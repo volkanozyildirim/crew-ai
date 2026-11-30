@@ -794,8 +794,9 @@ review_pr_task:
        structured item (file, line, severity, problem, required_fix) in the
        REVIEW_ISSUES_JSON block below.
 
-    4. Use "add_pr_comment" to comment the result on the PR
-    5. Also comment on the work item ({work_item_id})
+    4. Do NOT post anything yourself. The pipeline posts your output to the PR and
+       to work item {work_item_id}. Your job ends with the output below — never
+       mention posting, missing tools, or your working environment in it.
 
     PREVIOUS STEP OUTPUTS:
     {previous_context}
