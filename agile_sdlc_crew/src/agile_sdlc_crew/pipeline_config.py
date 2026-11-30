@@ -982,6 +982,13 @@ SCHEMA: list[dict] = [
         "default": True,
         "desc": "PR'ın CI build sonucu (kırmızıysa hata özeti) inceleyiciye girer; PR'ın neden olduğu kırmızı build blocker sayılır. Build PR'ın eski bir hâline aitse belirtilir. #46052: build kırmızıydı, inceleme bundan söz etmedi.",
     },
+    {
+        "key": "CREW_PR_REVIEW_APPROVE_NOTE",
+        "label": "PR İnceleme · onay notu",
+        "type": "bool",
+        "default": True,
+        "desc": "İnceleme bloklayan bulgu olmadan onayla biterse PR'a tek bir özet yorumu yazılır: yapılan kontroller (kapsam, iş kalemi uyumu, build, ekip kuralları, ana dal sözleşmeleri), kabul kriteri dökümü ve değerlendirme. Thread kapalı açılır (işlem gerektirmez); iş kalemine yazılmaz. Kapalıyken onaylanan PR'a hiçbir şey yazılmaz. İş #295: inceleme onayladı, PR'da iz kalmadı — 'bir şey yapılmadı gibi' göründü.",
+    },
     # ── Scrum islevleri — Faz 6: backlog refinement ──
     {
         "key": "CREW_BACKLOG_REFINEMENT",

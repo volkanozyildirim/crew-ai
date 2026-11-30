@@ -454,7 +454,8 @@ def _safe_get(client, repo_name: str, path: str, ref: str) -> str | None:
 
 def build_pr_context(client, repo_name: str, pr: dict, *, max_files: int | None = None, per_file: int = 6000,
                      new_file_max: int = 20_000, budget: int | None = None,
-                     bodies: dict | None = None, only_paths: set[str] | None = None) -> tuple[str, list[str]]:
+                     bodies: dict | None = None, only_paths: set[str] | None = None,
+                     skipped_out: list | None = None) -> tuple[str, list[str]]:
     """PR baglami + incelenen dosya listesi. `bodies` verilirse okunan dosya
     iceriklerini oraya yazar — suggestion dogrulamasi (verified_suggestion)
     icin gerekli, cunku oneri gercek satirlarla ortusmek zorunda.
@@ -541,6 +542,8 @@ def build_pr_context(client, repo_name: str, pr: dict, *, max_files: int | None 
         parts.append(f"\n(Artımlı inceleme: şu {len(unchanged)} dosya son Tempo incelemesinden beri DEĞİŞMEDİ, "
                      "bağlama alınmadı — önceki incelemede bakıldı: " + ", ".join(unchanged[:40])
                      + (" …" if len(unchanged) > 40 else "") + ")")
+    if skipped and skipped_out is not None:
+        skipped_out.extend(skipped)   # onay notu bunları "incelenmedi" diye adıyla yazar
     if skipped:
         parts.append(f"\n⚠️ BAĞLAM SINIRI: {len(skipped)} değişen dosya sığmadı ve İNCELENMEDİ: "
                      + ", ".join(skipped[:40]) + (" …" if len(skipped) > 40 else "")
@@ -910,6 +913,7 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
             log.info(f"  Son incelemeden beri değişenler okunamadı ({e}) — tam inceleme")
     incremental = changed_since is not None and bool(_pc.get("CREW_PR_REVIEW_INCREMENTAL"))
     file_bodies: dict[str, str] = {}
+    not_reviewed: list[str] = []
     if changes:
         file_bodies.update({"/" + p.lstrip("/"): new for p, (_old, new) in changes.items()})
         pr_ctx, files = tool_diff_context(changes, tool=tool), sorted(changes)
@@ -919,7 +923,8 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
         # Artımlı: yalnız son incelemeden beri değişen dosyalar. Değişmeyen dosyadaki açık bulgu
         # düzelmiş olamaz; sync_review de yalnız değişen dosyalardaki bulguyu kapatır.
         focus = set(changed_since) if incremental else None
-        pr_ctx, files = build_pr_context(client, rname, pr, bodies=file_bodies, only_paths=focus)
+        pr_ctx, files = build_pr_context(client, rname, pr, bodies=file_bodies, only_paths=focus,
+                                         skipped_out=not_reviewed)
         who = ("Bu PR insan tarafından geliştirildi. İncelemen DANIŞMA "
                "niteliğindedir: kodu sen değiştirmeyeceksin; bulgular PR yorumu olarak geliştiriciye gidecek. "
                "Somut, dosya/satır referanslı, uygulanabilir yaz.")
@@ -994,14 +999,23 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
                  f"{anch['cleared']} maddenin alıntısı dosyada bulunamadı (numara düşürüldü)")
 
     if tracked:
+        # Onay notu (kullanıcı, 2026-11-30): "hiç yorum olmaması bir şey yapılmadı gibi gözüküyor" —
+        # sorun yoksa da YAPILAN kontroller yazılır. Yalnız açık APPROVE kararında: karar belirsizse
+        # (inceleyici sonuç vermedi) "kontrol edildi" denmez.
+        note = verdict == "APPROVE" and bool(_pc.get("CREW_PR_REVIEW_APPROVE_NOTE"))
+        inc = (base_commit[:7], len(changed_since or [])) if incremental else None
+        checks = review_checks(
+            files=files, not_reviewed=not_reviewed, work_item_id=work_item_id if wi_fields else "",
+            build=build_info, tools=tools_used, repo_ctx=repo_ctx, discussion=bool(discussion),
+            incremental=inc) if note else None
         summary = tracked_summary_markdown(
             verdict=verdict, issues=issues, others=others, assessments=assessments, pr_id=pid,
             work_item_id=work_item_id or "?", files=len(files), head=head, build=build_info,
-            incremental=(base_commit[:7], len(changed_since or [])) if incremental else None)
+            incremental=inc, checks=checks, review_text=text if note else "")
         posted = sync_review(client, rname, pid, work_item_id, summary=summary, issues=issues,
                              file_bodies=file_bodies, reviewed=set(_key(f) for f in files),
                              changed_since=changed_since, state=state, head=head, others=others,
-                             assessments=assessments) if post else \
+                             assessments=assessments, approve_note=note) if post else \
             {"pr_summary": False, "inline": 0, "wi": False, "suggestions": 0}
     else:
         summary = review_summary_markdown(verdict=verdict, issues=issues, pr_id=pid, pr_url=pr_url,
@@ -1363,8 +1377,12 @@ def _issue_row(i: dict) -> str:
 
 def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[dict], assessments: list[dict],
                              pr_id, work_item_id: str, files: int, head: str, build: dict | None = None,
-                             incremental: tuple | None = None) -> str:
-    """Tek özet thread'inin metni (her koşuda yerinde güncellenir)."""
+                             incremental: tuple | None = None, checks: list[str] | None = None,
+                             review_text: str = "") -> str:
+    """Tek özet thread'inin metni (her koşuda yerinde güncellenir).
+
+    `checks` verilirse (onay notu) ve bloklayan bulgu / soru yoksa yapılan kontroller ile inceleyicinin
+    kabul kriteri dökümü ve özeti de yazılır — bulgu varken yazılmaz, özet bulguya odaklı kalır."""
     blocking = [i for i in issues if i.get("severity") in INLINE_SEVERITIES]
     questions = [i for i in issues if i.get("severity") == "question"]
     head7 = (head or "")[:7]
@@ -1412,8 +1430,99 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
             # değerlendirdi, süzgeç (insan yanıtı = karar) hepsini attı — "değerlendirilemedi" bir arıza gibi okundu.
             lines.append("- _Bulgularının hepsini geliştirici yanıtlamış; konular karara bağlı, ikinci görüş gerekmedi._"
                          if settled == len(others) else "- _Bulguları bu koşuda değerlendirilemedi._")
+    if checks and not blocking and not questions:
+        lines += ["", "### Yapılan kontroller"] + [f"- {c}" for c in checks]
+        sec = review_sections(review_text)
+        if sec.get("criteria"):
+            lines += ["", "### Kabul kriterleri", sec["criteria"]]
+        if sec.get("summary"):
+            lines += ["", "### Değerlendirme", sec["summary"]]
+        lines += ["", "_Bu not bilgi amaçlıdır; yanıt ya da işlem gerektirmez._"]
     lines += ["", "---", f"*Tempo — PR İnceleme (danışma) · son incelenen commit: {head7} · {SUMMARY_MARK}*"]
     return "\n".join(lines)
+
+
+_SECTION_HEAD_RE = re.compile(r"^\*\*([^*\n]{2,80}?):\*\*[ \t]*(.*)$")
+_SECTION_END_RE = re.compile(r"^\s*(REVIEW_ISSUES_JSON|OTHER_REVIEWER_JSON|REVIEW_DECISION)\b")
+_SECTION_KINDS = (("criteria", re.compile(r"kabul\s+kriter|acceptance\s+criteria", re.I)),
+                  ("summary", re.compile(r"^\s*(özet|summary)\s*$", re.I)))
+_SECTION_CAPS = {"criteria": 2500, "summary": 1200}
+
+
+def review_sections(text: str) -> dict:
+    """İnceleyici çıktısından onay notuna girecek iki bölüm: kabul kriteri dökümü ve özet.
+
+    Bölüm, satır BAŞINDAKİ `**Başlık:**` ile açılır; sonraki satır başı başlığında ya da makine
+    bloklarında (REVIEW_ISSUES_JSON …, kod çiti) biter. `- **Kriter:** MET` gibi madde satırları başlık
+    değildir (satır `-` ile başlar). Başlık bulunamazsa bölüm yoktur — uydurulmaz. MET/UNMET
+    Türkçeleştirilir, Azure `@<GUID>` anması etkisizleştirilir (not kimseyi bildirimle çağırmasın)."""
+    out: dict[str, str] = {}
+    kind: str | None = None
+    buf: list[str] = []
+
+    def close():
+        nonlocal kind, buf
+        if kind and kind not in out:
+            body = "\n".join(buf).strip()
+            body = re.sub(r"\bUNMET\b", "karşılanmadı", body)
+            body = re.sub(r"\bMET\b", "karşılandı", body)
+            body = re.sub(r"@<[0-9A-Fa-f-]{36}>", "@(kişi)", body)
+            cap = _SECTION_CAPS[kind]
+            if len(body) > cap:
+                body = body[:cap].rsplit("\n", 1)[0].rstrip() + "\n…"
+            if body:
+                out[kind] = body
+        kind, buf = None, []
+
+    for line in (text or "").splitlines():
+        if _SECTION_END_RE.match(line) or line.lstrip().startswith("```"):
+            close()
+            continue
+        m = _SECTION_HEAD_RE.match(line)
+        if m:
+            close()
+            kind = next((k for k, rx in _SECTION_KINDS if rx.search(m.group(1))), None)
+            buf = [m.group(2)] if kind and m.group(2).strip() else []
+            continue
+        if kind:
+            buf.append(line)
+    close()
+    return out
+
+
+def review_checks(*, files: list[str], not_reviewed: list[str] | None = None, work_item_id: str = "",
+                  build: dict | None = None, tools: bool = False, repo_ctx: str = "", discussion: bool = False,
+                  incremental: tuple | None = None) -> list[str]:
+    """Onay notundaki "Yapılan kontroller" satırları — yalnız GERÇEKTEN yapılanlar; model metninden değil
+    koşunun kendi olgularından (bağlama ne girdiyse). Sığmayıp incelenmeyen dosya saklanmaz."""
+    names = ", ".join(f"`{_key(f)}`" for f in files[:8]) + (f" +{len(files) - 8} dosya" if len(files) > 8 else "")
+    scope = (f"`{incremental[0]}` sonrası değişen {incremental[1]} dosyadan {len(files)} tanesi (artımlı)"
+             if incremental else f"değişen {len(files)} dosya")
+    out = [f"**Kapsam:** {scope} incelendi" + (f" — {names}" if names else "")]
+    if not_reviewed:
+        out.append(f"⚠️ **İncelenmeyen:** {len(not_reviewed)} dosya bağlama sığmadı, bu not onları kapsamaz — "
+                   + ", ".join(f"`{_key(f)}`" for f in not_reviewed[:8])
+                   + (f" +{len(not_reviewed) - 8} dosya" if len(not_reviewed) > 8 else ""))
+    if work_item_id:
+        out.append(f"**İş kalemi uyumu:** #{work_item_id} gereksinimleri ve kabul kriterleriyle karşılaştırıldı "
+                   "(eksik / hatalı / kapsam dışı değişiklik)")
+    b = build or {}
+    if b and (b.get("effective") or b.get("result")) == "succeeded":
+        out.append(f"**Build:** `{b.get('definition')}` #{b.get('build_id')} geçti"
+                   + (" — ⚠️ PR'ın eski bir hâline ait" if b.get("stale") else ""))
+    m = re.search(r"# TARGET REPO RULES \(([^)\n]*?) on `", repo_ctx or "")
+    if m:
+        out.append(f"**Ekip kuralları:** deponun kendi kurallarına göre bakıldı (`{m.group(1)}`)")
+    n = (repo_ctx or "").count("değişen dosya bunu extends/implements ediyor")
+    if n:
+        out.append(f"**Ana dal sözleşmeleri:** değişen kodun dayandığı {n} taban sınıf/arayüz hedef daldaki "
+                   "güncel hâliyle karşılaştırıldı")
+    if tools:
+        out.append("**Birleşmiş hâl:** inceleyici PR'ın hedef dalla birleşmiş koduna erişerek çalıştı "
+                   "(çağıranlar, taban sınıflar, testler)")
+    if discussion:
+        out.append("**Önceki tartışma:** PR'daki yorumlar ve alınmış kararlar dikkate alındı")
+    return out
 
 
 def _worth_posting(issues: list[dict], assessments: list[dict], others: list[dict]) -> bool:
@@ -1434,17 +1543,20 @@ def _mask(text: str) -> str:
 
 def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, issues: list[dict],
                 file_bodies: dict, reviewed: set[str], changed_since: set[str] | None, state: dict, head: str,
-                others: list[dict], assessments: list[dict], wi: bool = True) -> dict:
+                others: list[dict], assessments: list[dict], wi: bool = True,
+                approve_note: bool = False) -> dict:
     """PR'ı bu incelemeyle EŞİTLE (yeniden yazma değil):
     · yeni bloklayan bulgu → satır yorumu (parmak izli); aynı bulgu zaten açıksa dokunulmaz
     · öteki aracın zaten yazdığı ve doğrulanan bulgu tekrar yazılmaz
     · Tempo'nun açık bulgusu artık yoksa VE dosyası son incelemeden beri değiştiyse → "çözüldü" + kapat
     · Tempo'nun kapattığı bulgu geri geldiyse → yeniden aç; insanın yanıtladığı thread'e dokunulmaz
     · tek özet thread'i yerinde güncellenir (son incelenen commit onda); WI'a yalnız ilk açılışta yazılır
+    · approve_note: söylenecek bulgu yokken de özet (yapılan kontroller) yazılır — KAPALI thread olarak,
+      çünkü işlem gerektirmez ve "yorumlar çözülmeli" politikasını tıkamamalı; WI'a yazılmaz
     · öteki aracın hatalı/eskimiş/yanlış kapatılmış/çelişen bulgusuna kendi thread'inde bir kez ikinci görüş"""
     from agile_sdlc_crew.main import _add_wi_comment
     posted = {"pr_summary": False, "inline": 0, "kept": 0, "resolved": 0, "reopened": 0, "assess": 0,
-              "wi": False, "suggestions": 0, "covered": 0}
+              "wi": False, "suggestions": 0, "covered": 0, "note": False}
     head7 = (head or "")[:7]
     found = state.get("findings") or {}
     open_other = {f["ref"].lstrip("#") for f in others if f["status"] in _OPEN}
@@ -1536,6 +1648,16 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                     posted["wi"] = True
                 except Exception as e:  # noqa: BLE001
                     log.info(f"  WI yorumu yazılamadı: {e}")
+        elif approve_note:
+            res = client.add_pr_comment(rname, pid, _mask(summary))
+            posted["pr_summary"] = posted["note"] = True
+            log.info("  Bloklayan bulgu yok — yapılan kontroller onay notu olarak yazıldı (kapalı thread)")
+            try:
+                tid = (res or {}).get("id")
+                if tid:
+                    client.set_pr_thread_status(rname, pid, tid, "fixed")
+            except Exception as e:  # noqa: BLE001
+                log.info(f"  Onay notu thread'i kapatılamadı: {e}")
         else:
             log.info("  Bloklayan bulgu / soru / öteki araç düzeltmesi yok — özet yazılmadı")
     except Exception as e:  # noqa: BLE001
