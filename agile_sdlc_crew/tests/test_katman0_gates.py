@@ -10603,6 +10603,85 @@ def test_pr_review_tracking():
                         others=prv.other_reviewer_findings(threads_assessed), assessments=asm)
         check("ikinci görüş aynı thread'e iki kez yazılmaz", not any(c[0] == "reply" and c[1] == 11 for c in fz4.calls)
               and len(twice) == 3)
+
+        # ── Onay notu (iş #295, PR #47349): onaylanan incelemede PR'da hiçbir iz kalmıyordu ──
+        rv = ("## PR İnceleme Sonucu\n**Verdict:** APPROVE\n\nBu PR tek parçayı karşılıyor.\n\n"
+              "**Kabul Kriterleri Kontrolü:**\n"
+              "- **PVZ siparişleri CREATED oluyor:** UNMET (bu depoda kısmen). Tarife seçimi core'da.\n"
+              "- **delivery_point gönderiliyor:** MET. `src/Validation/CreatePackage.php:42`\n\n"
+              "**İş Uyumu:**\n- Bu depoda eksik gereksinim yok.\n\n"
+              "**Kod Kalitesi (SOLID & Clean Code):**\n- **Sorunlar:**\n  - (minor) dönüş tipi yok.\n\n"
+              "**Kapsam Dışı Değişiklik:** Yok.\n\n**Issue List:**\nREVIEW_ISSUES_JSON:\n```json\n"
+              '{"issues": []}\n```\n\n**Özet:** Değişiklik iş kalemine uyuyor @<11111111-2222-3333-4444-555555555555>. '
+              "core ve Orkestra PR'ları hâlâ gerekli.\n\nREVIEW_DECISION: APPROVE")
+        sec = prv.review_sections(rv)
+        check("onay notu: kabul kriteri dökümü çıkarılır, MET/UNMET Türkçe, sonraki başlıkta biter",
+              "karşılanmadı (bu depoda kısmen)" in sec.get("criteria", "") and ":** karşılandı." in sec["criteria"]
+              and "UNMET" not in sec["criteria"] and "eksik gereksinim" not in sec["criteria"]
+              and "dönüş tipi" not in sec["criteria"], str(sec))
+        check("onay notu: özet çıkarılır, makine bloğunda biter, Azure anması etkisiz",
+              sec.get("summary", "").startswith("Değişiklik iş kalemine uyuyor @(kişi)")
+              and "REVIEW_DECISION" not in sec["summary"] and "Orkestra" in sec["summary"], str(sec))
+        check("onay notu: başlık yoksa bölüm uydurulmaz", prv.review_sections("düz metin\nREVIEW_DECISION: APPROVE") == {})
+        rctx = ("\n\n# PR BUILD\n`cargo-cdek-test` #144541: tests PASSED.\n\n# TARGET REPO RULES (cargo-cdek/CLAUDE.md on "
+                "`main`, current)\nkurallar\n\n# BASE CONTRACTS (`main`, current — NOT changed by this PR)\n"
+                "\n## /src/A.php — 2 değişen dosya bunu extends/implements ediyor\n```\nx\n```")
+        chk = prv.review_checks(files=["/src/Validation/CreatePackage.php", "/tests/src/CreatePackageTest.php"],
+                                not_reviewed=["/tests/Big.php"], work_item_id="79604",
+                                build={"definition": "cargo-cdek-test", "build_id": 144541, "effective": "succeeded"},
+                                tools=True, repo_ctx=rctx, discussion=True)
+        joined = "\n".join(chk)
+        check("onay notu: kontroller koşunun olgularından — kapsam (dosya adlarıyla), WI, build, kurallar, sözleşme",
+              "değişen 2 dosya incelendi" in chk[0] and "`src/Validation/CreatePackage.php`" in chk[0]
+              and "#79604" in joined and "`cargo-cdek-test` #144541 geçti" in joined
+              and "`cargo-cdek/CLAUDE.md`" in joined and "1 taban sınıf/arayüz" in joined
+              and "Birleşmiş hâl" in joined and "Önceki tartışma" in joined, joined)
+        check("onay notu: sığmayıp incelenmeyen dosya adıyla yazılır, saklanmaz",
+              "İncelenmeyen" in chk[1] and "`tests/Big.php`" in chk[1])
+        bare = prv.review_checks(files=["/a.php"], build={"definition": "x-test", "build_id": 1, "effective": "failed"})
+        check("onay notu: yapılmayan kontrol yazılmaz (WI yok, build kırmızı, kural/sözleşme/araç/tartışma yok)",
+              len(bare) == 1 and "Kapsam" in bare[0], str(bare))
+        inc_chk = prv.review_checks(files=["/a.php"], incremental=("abc1234", 3))
+        check("onay notu: artımlı kapsam açıkça yazılır", "`abc1234` sonrası değişen 3 dosyadan 1 tanesi (artımlı)" in inc_chk[0])
+        note = prv.tracked_summary_markdown(verdict="APPROVE", issues=[], others=[], assessments=[], pr_id=47349,
+                                            work_item_id="79604", files=2, head="5e619dbf5f", checks=chk, review_text=rv)
+        check("onay notu özeti: durum + kontroller + kabul kriterleri + değerlendirme, Tempo yorumu olarak tanınır",
+              "✅ Bloklayan bulgu yok" in note and "### Yapılan kontroller" in note and "### Kabul kriterleri" in note
+              and "### Değerlendirme" in note and "işlem gerektirmez" in note and "(minor)" not in note
+              and "son incelenen commit: 5e619db" in note and prv.SUMMARY_MARK in note and is_bot_comment(note))
+        blocked = prv.tracked_summary_markdown(verdict="CHANGES_REQUIRED", issues=issues[:1], others=[], assessments=[],
+                                               pr_id=1, work_item_id="1", files=2, head="abc", checks=chk, review_text=rv)
+        check("bloklayan bulgu varken kontrol listesi yazılmaz (özet bulguya odaklı kalır)",
+              "### Yapılan kontroller" not in blocked and "### Açık bulgular" in blocked)
+        fz6 = FakeAz()
+        wi_calls.clear()
+        res6 = prv.sync_review(fz6, "cargo-cdek", 47349, "79604", summary=note, issues=[], file_bodies={},
+                               reviewed={"src/Validation/CreatePackage.php"}, changed_since=None,
+                               state={"findings": {}, "summary": None}, head="5e619dbf5f", others=[], assessments=[],
+                               approve_note=True)
+        check("onay notu: bulgu yokken tek özet yorumu açılır ve KAPALI (fixed) bırakılır; WI'a yazılmaz",
+              fz6.calls == [("add", None, note), ("status", 99, "fixed")] and res6["note"] and res6["pr_summary"]
+              and res6["inline"] == 0 and wi_calls == [], fz6.calls)
+        fz7 = FakeAz()
+        res7 = prv.sync_review(fz7, "cargo-cdek", 47349, "79604", summary=note, issues=[], file_bodies={},
+                               reviewed=set(), changed_since=None, state={"findings": {}, "summary": None},
+                               head="h", others=[], assessments=[])
+        check("ayar kapalıyken (approve_note=False) eski davranış: onaylanan PR'a hiçbir şey yazılmaz",
+              fz7.calls == [] and not res7["pr_summary"] and not res7["note"])
+        fz8 = FakeAz()
+        st8 = {"findings": {}, "summary": {"thread_id": 1, "comment_id": 1, "status": "fixed"}}
+        res8 = prv.sync_review(fz8, "cargo-cdek", 47349, "79604", summary=note, issues=[], file_bodies={},
+                               reviewed=set(), changed_since=None, state=st8, head="h", others=[], assessments=[],
+                               approve_note=True)
+        check("onay notu: özet zaten varsa İKİNCİ yorum açılmaz, yerinde güncellenir",
+              fz8.calls == [("update", 1, note)] and not res8["note"], fz8.calls)
+        from agile_sdlc_crew import pipeline_config as _pcn
+        import inspect as _insp
+        rsrc = _insp.getsource(prv.run_pr_review)
+        check("onay notu ayarı kayıtlı (varsayılan açık) ve yalnız açık APPROVE kararında devreye girer",
+              any(d["key"] == "CREW_PR_REVIEW_APPROVE_NOTE" and d["default"] is True for d in _pcn.SCHEMA)
+              and 'verdict == "APPROVE" and bool(_pc.get("CREW_PR_REVIEW_APPROVE_NOTE"))' in rsrc
+              and "approve_note=note" in rsrc)
     finally:
         _main._add_wi_comment = _orig
 
