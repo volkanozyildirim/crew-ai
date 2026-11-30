@@ -10623,6 +10623,24 @@ def test_pr_review_tracking():
               sec.get("summary", "").startswith("Değişiklik iş kalemine uyuyor @(kişi)")
               and "REVIEW_DECISION" not in sec["summary"] and "Orkestra" in sec["summary"], str(sec))
         check("onay notu: başlık yoksa bölüm uydurulmaz", prv.review_sections("düz metin\nREVIEW_DECISION: APPROVE") == {})
+        # İş #296 (PR #47373): inceleyici özetine kendi ortamını yazdı ve bu, ekip arkadaşının PR'ına gitti.
+        meta = prv.review_sections(
+            "**Özet:** Orkestra'ya düşen tek gereksinim doğru uygulanmış, testi de güncellenmiş. WI'ın asıl "
+            "düzeltmeleri core reposunda takip edilmeli. Bu ortamda PR'a ve WI'a yorum ekleyecek bir araç yoktu, "
+            "bu yüzden yorum gönderemedim. Pipeline'ın bu çıktıyı göndermesi gerekiyor.\n\nREVIEW_DECISION: APPROVE")
+        check("#296: inceleyicinin kendi ortamı / yorum gönderme cümleleri PR notuna girmez, gerisi kalır",
+              meta.get("summary") == "Orkestra'ya düşen tek gereksinim doğru uygulanmış, testi de güncellenmiş. "
+              "WI'ın asıl düzeltmeleri core reposunda takip edilmeli.", str(meta))
+        legit = ("Hata durumunda log yazılmıyor, yorum satırı eklenmemiş. Pipeline event'i Orkestra'ya gönderiyor. "
+                 "Araç seti değişmedi, test yok.")
+        check("#296 süzgeci dar: kod hakkındaki cümleler (log yazılmıyor, pipeline gönderiyor, test yok) atılmaz",
+              prv.review_sections(f"**Özet:** {legit}").get("summary") == legit)
+        import yaml as _yaml
+        _rt = _yaml.safe_load(open(Path(prv.__file__).parent / "config" / "tasks.yaml", encoding="utf-8"))
+        _rd = _rt["review_pr_task"]["description"]
+        check("#296 kök neden: review görevi ajana yorum YAZDIRMAZ (aracı yok, pipeline yazar)",
+              "add_pr_comment" not in _rd and "Also comment on the work item" not in _rd
+              and "Do NOT post anything yourself" in _rd and "{work_item_id}" in _rd)
         rctx = ("\n\n# PR BUILD\n`cargo-cdek-test` #144541: tests PASSED.\n\n# TARGET REPO RULES (cargo-cdek/CLAUDE.md on "
                 "`main`, current)\nkurallar\n\n# BASE CONTRACTS (`main`, current — NOT changed by this PR)\n"
                 "\n## /src/A.php — 2 değişen dosya bunu extends/implements ediyor\n```\nx\n```")

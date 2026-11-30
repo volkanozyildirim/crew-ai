@@ -1447,6 +1447,27 @@ _SECTION_END_RE = re.compile(r"^\s*(REVIEW_ISSUES_JSON|OTHER_REVIEWER_JSON|REVIE
 _SECTION_KINDS = (("criteria", re.compile(r"kabul\s+kriter|acceptance\s+criteria", re.I)),
                   ("summary", re.compile(r"^\s*(özet|summary)\s*$", re.I)))
 _SECTION_CAPS = {"criteria": 2500, "summary": 1200}
+# İş #296 (PR #47373): görev metni "add_pr_comment ile yorum yaz" diyordu, ajanın öyle bir aracı yok —
+# özetine "bu ortamda yorum ekleyecek bir araç yoktu, gönderemedim; pipeline göndermeli" yazdı ve bu
+# cümleler ekip arkadaşının PR'ına gitti. Yönerge düzeltildi; bu süzgeç ikinci katman: inceleyicinin
+# KENDİ ortamı / yorum gönderme hakkındaki cümleleri PR'a yazılmaz.
+_META_SENTENCE_RE = re.compile(
+    r"add_pr_comment"
+    r"|yorum\w*\s+(?:gönder|ekle|yaz)\w*[ea]m[ea]d\w+"                    # "yorum gönderemedim"
+    r"|\b(?:gönder|ekle|yaz)\w*[ea]m[ea]d[ıi]m\b"                         # birinci tekil: "…ekleyemedim"
+    r"|(?:yorum|comment)\w*.{0,40}\b(?:araç|tool)\w*.{0,20}\b(?:yok|mevcut değil|not available|unavailable)"
+    r"|pipeline\S*\s+bu\s+(?:çıktı|sonuc|sonuç|yorum)\w*\s+(?:gönder|yaz|ekle|paylaş)"
+    r"|(?:could not|unable to|cannot) post", re.I)
+
+
+def _drop_meta_sentences(body: str) -> str:
+    """İnceleyicinin kendi araçları / yorum gönderme hakkındaki cümleleri at (satır yapısı korunur)."""
+    out = []
+    for line in body.split("\n"):
+        keep = [s for s in re.split(r"(?<=[.!?])\s+", line) if not _META_SENTENCE_RE.search(s)]
+        if keep or not line.strip():
+            out.append(" ".join(keep))
+    return "\n".join(out).strip()
 
 
 def review_sections(text: str) -> dict:
@@ -1463,7 +1484,7 @@ def review_sections(text: str) -> dict:
     def close():
         nonlocal kind, buf
         if kind and kind not in out:
-            body = "\n".join(buf).strip()
+            body = _drop_meta_sentences("\n".join(buf).strip())
             body = re.sub(r"\bUNMET\b", "karşılanmadı", body)
             body = re.sub(r"\bMET\b", "karşılandı", body)
             body = re.sub(r"@<[0-9A-Fa-f-]{36}>", "@(kişi)", body)
