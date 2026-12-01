@@ -99,6 +99,20 @@ def _clip(text: str, n: int) -> str:
     return head[:cut + 1] + " …"
 
 
+_CODE_SPAN_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
+
+
+def _no_html(text: str) -> str:
+    """İnceleyici metnindeki HAM HTML'i etkisizleştir: kod alanı (`…` / ```…```) DIŞINDAKİ etiket
+    başlangıçları `&lt;` olur. Metin LLM çıktısıdır ve PR yazarının kodundan / açıklamasından etkilenir;
+    PR yorumu markdown'ı ham HTML'i işler (`<img src=…>` bir izleme pikseli, `<a href=…>` bir oltalama
+    bağlantısı olur). Etiket SİLİNMEZ — `Collection<Order>` okunur kalır; kod alanının içi olduğu gibi
+    durur (orada markdown zaten HTML işlemez, kaçış yazılsa `&lt;` diye görünürdü). `a < b` gibi
+    karşılaştırmalara dokunulmaz. İş kalemi (HTML) yolunda asıl kapı `main._escape_inline`'dır."""
+    parts = _CODE_SPAN_RE.split(text or "")
+    return "".join(p if n % 2 else re.sub(r"<(?=[A-Za-z/!?])", "&lt;", p) for n, p in enumerate(parts))
+
+
 # Yorumda bir bulgunun alanlarına tanınan üst sınırlar (karakter). Bilerek geniş: yorum teknik, eksiksiz ve
 # yol gösterici olmalı (kullanıcı, 2026-12-01) — inceleyicinin yazdığı açıklama ve düzeltme yolu kırpılmaz.
 PROBLEM_MAX, FIX_MAX, QUOTE_MAX = 2000, 2500, 400
@@ -112,7 +126,7 @@ def finding_lines(issue: dict, *, problem_label: str = "Sorun", fix_label: str =
     def body(key: str, n: int) -> str:
         # _plain DEĞİL: o `<...>` etiketlerini siler ve `Collection<Order>`, `<?php` gibi teknik metni bozar.
         # Çok satırlı metin (kod bloğu dahil) madde içinde kalsın diye devam satırları girintilenir.
-        return _clip(str(issue.get(key) or ""), n).replace("\n", "\n  ")
+        return _no_html(_clip(str(issue.get(key) or ""), n)).replace("\n", "\n  ")
 
     out = [f"- **{problem_label}:** {body('problem', PROBLEM_MAX) or '—'}"]
     ev = issue.get("evidence") or {}
@@ -297,11 +311,11 @@ def inline_comment_text(issue: dict, *, suggestion: dict | None = None) -> str:
     head = (f"🤖 **[{issue.get('id')}] {str(issue.get('severity', '')).upper()}"
             f"{' — EKSİK' if absent else ''}** (pipeline inceleme katkısı, danışma)\n\n"
             + ("_Bu satırdaki kodda hata yok — eksik olan şey buraya ait._\n\n" if absent else "")
-            + f"**Sorun:** {_clip(str(issue.get('problem') or ''), PROBLEM_MAX)}")
+            + f"**Sorun:** {_no_html(_clip(str(issue.get('problem') or ''), PROBLEM_MAX))}")
     # Yol gösterici ek bilgi: hangi gereksinim, başka hangi dosya değişmeli, repoda örneği nerede.
     # Kanıt alıntısı yazılmaz — yorum zaten o satırın üstünde durur.
     extra = [ln[2:] for ln in finding_lines(issue, quote=False)[1:] if not ln.startswith("- **Nasıl düzeltilir:**")]
-    fix = _clip(str(issue.get("required_fix") or ""), FIX_MAX)
+    fix = _no_html(_clip(str(issue.get("required_fix") or ""), FIX_MAX))
     if extra:
         head += "\n\n" + "\n\n".join(extra)
     if suggestion and suggestion.get("code") is not None:
@@ -1440,13 +1454,13 @@ def parse_other_assessment(text: str) -> list[dict]:
         ref = str(a.get("ref") or "").strip().lower()
         if v in OTHER_VERDICTS and ref:
             out.append({"ref": ref.lstrip("#"),
-                        "verdict": v, "reason": _clip(str(a.get("reason") or ""), 1500)})
+                        "verdict": v, "reason": _no_html(_clip(str(a.get("reason") or ""), 1500))})
     return out
 
 
 def _issue_row(i: dict) -> str:
     loc = f"`{_key(i.get('file', ''))}:{i.get('line') or '?'}`"
-    return f"{loc} — {_clip(' '.join(str(i.get('problem') or '').split()), 260)}"
+    return f"{loc} — {_no_html(_clip(' '.join(str(i.get('problem') or '').split()), 260))}"
 
 
 def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[dict], assessments: list[dict],
@@ -1582,6 +1596,9 @@ def review_sections(text: str) -> dict:
             body = re.sub(r"\bUNMET\b", "karşılanmadı", body)
             body = re.sub(r"\bMET\b", "karşılandı", body)
             body = re.sub(r"@<[0-9A-Fa-f-]{36}>", "@(kişi)", body)
+            # Şablondaki "- [Kriter]: MET" köşeli parantezi aynen kopyalanıyor → okunur başlığa çevir
+            body = re.sub(r"(?m)^(\s*[-*]\s*)\[([^\]\n]{3,300})\]\s*:\s*", r"\1**\2:** ", body)
+            body = _no_html(body)
             cap = _SECTION_CAPS[kind]
             if len(body) > cap:
                 body = body[:cap].rsplit("\n", 1)[0].rstrip() + "\n…"

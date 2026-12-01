@@ -869,11 +869,36 @@ def _md_to_html(md: str) -> str:
     return "\n".join(result)
 
 
+_INLINE_SAFE_TAG_RE = re.compile(
+    r"&lt;(/?)(details|summary|br|hr|b|i|em|strong|u|sub|sup|small|code|pre|p|ul|ol|li|h[1-6]|table|tr|th|td)"
+    r"\s*(/?)&gt;", re.I)
+
+
+def _escape_inline(text: str) -> str:
+    """Satır içi metni HTML'e güvenli kıl: `<`, `>` ve çıplak `&` kaçırılır; yalnız kendi şablonlarımızın
+    kullandığı ÖZNİTELİKSİZ birkaç etiket geri açılır.
+
+    İş kalemi yorumu HTML olarak gönderilir ve bu metnin içinde LLM çıktısı vardır (inceleyicinin sorun /
+    düzeltme / özet metni) — o çıktı da PR yazarının kodundan ve açıklamasından etkilenir. Kaçırılmazsa
+    `<img src=…>` ya da `<a href=…>` iş kalemine aynen girer; ayrıca `Collection<Order>` gibi teknik metin
+    etiket sanılıp görünmez olur. Etiketler SİLİNMEZ, kaçırılır: metin okunur kalır."""
+    text = re.sub(r"&(?!#?\w{1,10};)", "&amp;", text)
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    return _INLINE_SAFE_TAG_RE.sub(r"<\1\2\3>", text)
+
+
 def _format_inline(text: str) -> str:
-    """Inline markdown: bold, italic, code, link."""
-    import html as _html
+    """Inline markdown: bold, italic, code, link. Girdi önce HTML'e karşı kaçırılır (`_escape_inline`)."""
+    text = _escape_inline(text)
+
+    def _link(m):
+        # Yalnız http(s) hedefi bağlantı olur: `javascript:` / `data:` hedefi düz metin kalır.
+        url = m.group(2).strip()
+        if re.match(r"https?://", url, re.I):
+            return f'<a href="{url.replace(chr(34), "&quot;")}">{m.group(1)}</a>'
+        return f"{m.group(1)} ({url})"
     # Links: [text](url)
-    text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', text)
+    text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link, text)
     # Inline code: `code`
     text = re.sub(r'`([^`]+)`', r'<code>\1</code>', text)
     # Bold: **text** veya __text__
