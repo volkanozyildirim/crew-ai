@@ -10771,7 +10771,8 @@ def test_pr_review_tracking():
         tech = prv.finding_lines({"problem": "`Collection<Order>` dönüyor, `<?php` başlığı yok.\n```php\n$a = 1;\n```",
                                   "required_fix": ""})
         check("bulgu dökümü teknik metni bozmaz (<...> silinmez), olmayan alan yazılmaz, çok satır madde içinde kalır",
-              "`Collection<Order>`" in tech[0] and "`<?php`" in tech[0] and "\n  ```php\n  $a = 1;" in tech[0]
+              "`Collection<Order>`" in tech[0].replace(prv._WJ, "") and "`<?php`" in tech[0].replace(prv._WJ, "")
+              and "\n  ```php\n  $a = 1;" in tech[0]
               and len(tech) == 1, str(tech))
         s299 = prv.tracked_summary_markdown(verdict="CHANGES_REQUIRED", issues=[i299], others=others, assessments=asm[:1],
                                             pr_id=47352, work_item_id="79581", files=3, head="d5a2e70")
@@ -10829,7 +10830,36 @@ def test_pr_review_tracking():
         nh = prv._no_html(evil)
         check("PR yolu: kod alanı dışındaki etiket başlangıcı kaçırılır, kod alanı ve `a < b` aynen kalır",
               "<img" not in nh and "&lt;img src=" in nh and "&lt;a href=" in nh and "&lt;/a>" in nh
-              and "`Collection<Order>`" in nh and "a < b" in nh, nh)
+              and f"`Collection<{prv._WJ}Order>`" in nh and "a < b" in nh, nh)
+        # Ayrıştırıcı farkı (2. güvenlik bulgusu): ilk sürüm "kod" sandığı yeri HAM bırakıyordu; markdown
+        # işleyicisi aynı metni farklı bölerse etiket işlenirdi. Artık sonuç bölmeye bağlı değil.
+        _tag = re.compile(r"<[A-Za-z/!?]")
+        tricky = ["\\`<img src=x onerror=alert(1)>`",                      # kaçışlı ters tırnak: işleyicide kod DEĞİL
+                  "``a` <img src=x> `b``",                                 # farklı uzunlukta ters tırnak dizisi
+                  "```\n<script>alert(1)</script>",                        # kapanmayan çit
+                  "| a |\n|---|\n| `x|<img src=y>` |",                     # tablo hücresi kod alanını böler
+                  "`a`<iframe src=x>`b`", "<!-- x --><?php ?></div>", "`` ` `` <svg/onload=1> `"]
+        check("ayrıştırıcıdan bağımsız: hiçbir girdide etiket başlangıcı kalmaz (kaçışlı ters tırnak, çit, tablo)",
+              all(not _tag.search(prv._no_html(t)) for t in tricky), str([prv._no_html(t) for t in tricky]))
+        check("kayıpsız: görünmez ayraç ve &lt; geri alınınca metin aynen çıkar; ikinci kez uygulamak değiştirmez",
+              all(prv._no_html(t).replace(prv._WJ, "").replace("&lt;", "<") == t
+                  and prv._no_html(prv._no_html(t)) == prv._no_html(t) for t in tricky + [evil]))
+        bad_issue = {"id": "R1`<b>", "file": "app/a`<img src=x>`|.php", "line": "3`<i>", "severity": "major<u>",
+                     "problem": "p", "required_fix": "f", "other_ref": "ab`<img>", "requirement_ids": ["AC1<img src=x>"],
+                     "fix_targets": ["app/b`<img>`.php"], "precedent": {"file": "c\\`<img>.php", "line": "9<b>"},
+                     "evidence": {"quote": "x\\`<img src=q>` </code><script>"}}
+        outs = (prv.finding_lines(bad_issue) + [prv.inline_comment_text(bad_issue), prv._issue_row(bad_issue), prv._loc(bad_issue),
+                prv.tracked_summary_markdown(verdict="CHANGES_REQUIRED", issues=[bad_issue], others=[], assessments=[],
+                                             pr_id=1, work_item_id="1", files=1, head="abc"),
+                prv.review_summary_markdown(verdict="CHANGES_REQUIRED", issues=[bad_issue], pr_id=1, pr_url="u",
+                                            work_item_id="1", files=1, text_tail="not <img src=z>"),
+                "\n".join(prv.review_checks(files=["/app/a`<img src=x>`.php"], not_reviewed=["/b`<i>`.php"]))])
+        check("kısa alanlar (dosya adı, satır, kimlik, gereksinim, alıntı) ters tırnaktan çıkıp etiket başlatamaz",
+              all(not _tag.search(o.replace("<details><summary>", "").replace("</summary>", "").replace("</details>", ""))
+                  for o in outs) and prv._loc(bad_issue) == "`app/aimg src=x.php:3i`", str(outs)[:1500])
+        check("kısa alan süzgeci olağan yolu bozmaz (Türkçe ad, alt dizin, sürüm, köşeli parantez)",
+              prv._ref("app/Ödeme/Sipariş-v2.1_test[1].php") == "app/Ödeme/Sipariş-v2.1_test[1].php" and prv._ref(None) == ""
+              and prv._ref("AC2") == "AC2")
         ev_issue = {"file": "a.php", "line": 1, "severity": "major", "problem": evil, "required_fix": "<script>x</script> silin."}
         check("bulgu dökümü ve satır yorumu ham HTML taşımaz",
               all("<img" not in x and "<script" not in x for x in prv.finding_lines(ev_issue))
