@@ -10693,6 +10693,56 @@ def test_pr_review_tracking():
                                approve_note=True)
         check("onay notu: özet zaten varsa İKİNCİ yorum açılmaz, yerinde güncellenir",
               fz8.calls == [("update", 1, note)] and not res8["note"], fz8.calls)
+        # ── Özet yalnız yazarın yapacağı iş varsa AÇIK (çözülecek) durur — kullanıcı, 2026-12-01 ──
+        empty = {"findings": {}, "summary": None}
+        statuses = lambda f: [c for c in f.calls if c[0] == "status"]
+        fz9 = FakeAz()   # iş #298 (core #47364): onay + öteki araca tek "kısmen doğru" görüşü
+        res9 = prv.sync_review(fz9, "core", 47364, "79533", summary=note, issues=[], file_bodies={}, reviewed=set(),
+                               changed_since=None, state=empty, head="h", others=others,
+                               assessments=[{"ref": "abb5ea1f", "verdict": "partly", "reason": "log var"}],
+                               approve_note=True)
+        check("#298: onay + yalnız öteki araca ikinci görüş → özet KAPALI yazılır (elle kapatmak gerekmez)",
+              ("add", None, note) in fz9.calls and statuses(fz9) == [("status", 99, "fixed")] and not res9["action"]
+              and any(c[0] == "reply" and c[1] == 10 for c in fz9.calls), fz9.calls)
+        fz10 = FakeAz()  # iş #299 (channel #47352): tek bloklayan bulgu öteki aracın AÇIK thread'inde
+        cov = [dict(issues[1])]
+        cov_summ = prv.tracked_summary_markdown(verdict="CHANGES_REQUIRED", issues=cov, others=others,
+                                                assessments=asm[:1], pr_id=47352, work_item_id="79581", files=3, head="d5a2e70")
+        res10 = prv.sync_review(fz10, "channel", 47352, "79581", summary=cov_summ, issues=cov, file_bodies={},
+                                reviewed=set(), changed_since=None, state=empty, head="d5a2e70", others=others,
+                                assessments=asm[:1])
+        check("#299: bulgu öteki aracın açık thread'inde izleniyorsa özet KAPALI yazılır, satıra tekrar yazılmaz",
+              res10["covered"] == 1 and res10["inline"] == 0 and not res10["action"]
+              and statuses(fz10) == [("status", 99, "fixed")] and len([c for c in fz10.calls if c[0] == "add"]) == 1,
+              fz10.calls)
+        check("#299: özet metni nedenini söyler (öteki aracın thread'inde izleniyor, işlem gerektirmez)",
+              "öteki inceleme aracının açık thread'lerinde izleniyor" in cov_summ and "işlem gerektirmez" in cov_summ
+              and "açık thread'lerinde izleniyor" not in summ)
+        fz11 = FakeAz()
+        res11 = prv.sync_review(fz11, "channel", 7, "", summary="s", issues=[issues[5]], file_bodies={}, reviewed=set(),
+                                changed_since=None, state=empty, head="h", others=[], assessments=[])
+        check("yanıt bekleyen soru varsa özet AÇIK kalır", res11["action"] and statuses(fz11) == []
+              and ("add", None, "s") in fz11.calls)
+        fz12 = FakeAz()
+        res12 = prv.sync_review(fz12, "channel", 7, "", summary="s", issues=[issues[3]], file_bodies={}, reviewed=set(),
+                                changed_since=None, state=empty, head="h", others=[], assessments=[])
+        check("Tempo'nun kendi bloklayan bulgusu varsa özet AÇIK kalır", res12["action"] and statuses(fz12) == []
+              and res12["inline"] == 1)
+        many_new = [{"id": f"N{i}", "file": f"app/N{i}.php", "line": 1, "severity": "major", "key": f"n{i}",
+                     "problem": "p", "basis": "code", "evidence": {}} for i in range(prv.MAX_INLINE_COMMENTS + 2)]
+        fz13 = FakeAz()
+        res13 = prv.sync_review(fz13, "channel", 7, "", summary="s", issues=many_new, file_bodies={}, reviewed=set(),
+                                changed_since=None, state=empty, head="h", others=[], assessments=[])
+        check("satıra sığmayan bulgu yalnız özette dursa da iş yazarındır: özet AÇIK",
+              res13["action"] and res13["inline"] == prv.MAX_INLINE_COMMENTS and statuses(fz13) == [])
+        _st = lambda s: {"findings": {}, "summary": {"thread_id": 1, "comment_id": 1, "status": s}}
+        fz14, fz15, fz16 = FakeAz(), FakeAz(), FakeAz()
+        for f, s, iss in ((fz14, "active", []), (fz15, "closed", []), (fz16, "fixed", [issues[3]])):
+            prv.sync_review(f, "channel", 7, "", summary="s", issues=iss, file_bodies={}, reviewed=set(),
+                            changed_since=None, state=_st(s), head="h", others=[], assessments=[])
+        check("var olan özet: iş kalmadıysa kapatılır; insanın seçtiği kapalı duruma dokunulmaz; yeni bulguyla yeniden açılır",
+              statuses(fz14) == [("status", 1, "fixed")] and statuses(fz15) == []
+              and ("status", 1, "active") in fz16.calls, str((fz14.calls, fz15.calls, fz16.calls)))
         from agile_sdlc_crew import pipeline_config as _pcn
         import inspect as _insp
         rsrc = _insp.getsource(prv.run_pr_review)
