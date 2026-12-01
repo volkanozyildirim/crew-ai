@@ -1401,6 +1401,11 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
             note = f" _(öteki aracın bulgusu `{i['other_ref']}`, doğrulandı)_" if i.get("other_ref") else ""
             lines.append(f"| {i.get('severity')} | `{_key(i.get('file', ''))}:{i.get('line') or '?'}` | "
                          f"{_plain(i.get('problem', ''))[:220].replace('|', '/')}{note} |")
+        open_refs = {f["ref"].lstrip("#").lower() for f in others if f["status"] in _OPEN}
+        if not questions and all((i.get("other_ref") or "").lower().lstrip("#") in open_refs for i in blocking):
+            # sync_review bu durumda özeti KAPALI yazar (iş #299): metin de nedenini söylesin
+            lines += ["", "_Bu bulgular öteki inceleme aracının açık thread'lerinde izleniyor; bu özet bilgi "
+                          "amaçlıdır, ayrıca yanıt ya da işlem gerektirmez._"]
     if questions:
         lines += ["", "### Yazara sorular", "_İş kaleminin yorumuna dayanıyor, bloklamaz; yanıtınız yeter._"]
         lines += [f"- {_issue_row(i)}" for i in questions]
@@ -1577,7 +1582,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
     · öteki aracın hatalı/eskimiş/yanlış kapatılmış/çelişen bulgusuna kendi thread'inde bir kez ikinci görüş"""
     from agile_sdlc_crew.main import _add_wi_comment
     posted = {"pr_summary": False, "inline": 0, "kept": 0, "resolved": 0, "reopened": 0, "assess": 0,
-              "wi": False, "suggestions": 0, "covered": 0, "note": False}
+              "wi": False, "suggestions": 0, "covered": 0, "note": False, "action": False}
     head7 = (head or "")[:7]
     found = state.get("findings") or {}
     open_other = {f["ref"].lstrip("#") for f in others if f["status"] in _OPEN}
@@ -1587,6 +1592,9 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
             current[fingerprint(i)] = i
     # 1) bloklayan bulgular
     new_posts = 0
+    # Yazarın TEMPO'ya karşı yapacağı iş: Tempo'nun kendi izlediği (açık / yeniden açılan / yeni) bloklayan
+    # bulgular. Öteki aracın açık thread'inde duran bulgu orada izlenir; insanın yanıtlayıp kapattığı karardır.
+    own_open = 0
     for fp, it in current.items():
         if it.get("severity") not in INLINE_SEVERITIES:
             continue
@@ -1597,7 +1605,9 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
         if ex:
             if ex["status"] in _OPEN:
                 posted["kept"] += 1
+                own_open += 1
             elif not ex["human_replied"]:
+                own_open += 1
                 try:
                     client.reply_to_pr_thread(rname, pid, ex["thread_id"], _mask(
                                               f"🔁 `{head7}` commit'inde bu sorun yeniden görünüyor: "
@@ -1607,6 +1617,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                 except Exception as e:  # noqa: BLE001
                     log.info(f"  Thread yeniden açılamadı ({ex['thread_id']}): {e}")
             continue
+        own_open += 1   # yeni bulgu: satıra sığmasa / yazılamasa da özette durur, iş yine yazarındır
         if new_posts >= MAX_INLINE_COMMENTS:
             continue
         try:
@@ -1651,34 +1662,41 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
         except Exception as e:  # noqa: BLE001
             log.info(f"  Öteki araç thread'ine yazılamadı ({f['thread_id']}): {e}")
     # 4) tek özet thread'i
+    # Özet AÇIK (çözülecek) yalnız yazarın Tempo'ya karşı yapacağı bir iş varsa kalır: Tempo'nun kendi
+    # bloklayan bulgusu ya da yanıt bekleyen soru. Bilgi niteliğindeki özet (onay notu, öteki araca ikinci
+    # görüş, öteki aracın açık thread'inde zaten izlenen bulgu) KAPALI yazılır — kullanıcı (2026-12-01):
+    # "alınacak bir aksiyon yoksa yorum resolve edilecek olarak gözükmesin". İş #298 (core #47364): onay +
+    # tek "kısmen doğru" görüşü açık yazıldı, elle kapatıldı; iş #299 (channel #47352): tek bulgu öteki
+    # aracın açık thread'indeydi, özet yine açık yazıldı, silindi.
     worth = _worth_posting(issues, assessments, others)
+    action = bool(own_open) or any(i.get("severity") == "question" for i in issues)
+    posted["action"] = action
     summ = state.get("summary")
     try:
         if summ:
             client.update_pr_comment(rname, pid, summ["thread_id"], summ["comment_id"], _mask(summary))
-            want = "active" if worth else "fixed"
-            if summ.get("status") != want:
-                client.set_pr_thread_status(rname, pid, summ["thread_id"], want)
+            is_open = (summ.get("status") or "active") in _OPEN
+            if action != is_open:   # insanın seçtiği kapalı durum (closed / wontFix) iş yokken değiştirilmez
+                client.set_pr_thread_status(rname, pid, summ["thread_id"], "active" if action else "fixed")
             posted["pr_summary"] = True
-        elif worth:
-            client.add_pr_comment(rname, pid, _mask(summary))
+        elif worth or approve_note:
+            res = client.add_pr_comment(rname, pid, _mask(summary))
             posted["pr_summary"] = True
-            if work_item_id and wi and any(i.get("severity") in INLINE_SEVERITIES for i in issues):
+            posted["note"] = not worth
+            if not action:
+                log.info("  Yazarın yapacağı iş yok — özet bilgi notu olarak yazıldı (kapalı thread)")
+                try:
+                    tid = (res or {}).get("id")
+                    if tid:
+                        client.set_pr_thread_status(rname, pid, tid, "fixed")
+                except Exception as e:  # noqa: BLE001
+                    log.info(f"  Özet thread'i kapatılamadı: {e}")
+            if worth and work_item_id and wi and any(i.get("severity") in INLINE_SEVERITIES for i in issues):
                 try:
                     _add_wi_comment(client, work_item_id, _mask(summary))
                     posted["wi"] = True
                 except Exception as e:  # noqa: BLE001
                     log.info(f"  WI yorumu yazılamadı: {e}")
-        elif approve_note:
-            res = client.add_pr_comment(rname, pid, _mask(summary))
-            posted["pr_summary"] = posted["note"] = True
-            log.info("  Bloklayan bulgu yok — yapılan kontroller onay notu olarak yazıldı (kapalı thread)")
-            try:
-                tid = (res or {}).get("id")
-                if tid:
-                    client.set_pr_thread_status(rname, pid, tid, "fixed")
-            except Exception as e:  # noqa: BLE001
-                log.info(f"  Onay notu thread'i kapatılamadı: {e}")
         else:
             log.info("  Bloklayan bulgu / soru / öteki araç düzeltmesi yok — özet yazılmadı")
     except Exception as e:  # noqa: BLE001
