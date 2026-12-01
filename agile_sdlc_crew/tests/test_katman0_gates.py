@@ -10823,6 +10823,34 @@ def test_pr_review_tracking():
               and "a direction the developer can follow WITHOUT asking you" in _rt["review_pr_task"]["expected_output"]
               and "**Summary:**" in _rt["review_pr_task"]["expected_output"]
               and "what the developer should actually do about it" in prv.review_contract_block(prior={}, others=others, incremental=None))
+        # ── Güvenlik: inceleyici metni (LLM çıktısı, PR yazarının içeriğinden etkilenir) ham HTML taşıyamaz ──
+        evil = ("Burada <img src=https://x/p.png onerror=alert(1)> ve <a href=\"https://evil\">tıkla</a> var; "
+                "`Collection<Order>` ve a < b karşılaştırması aynen kalmalı.")
+        nh = prv._no_html(evil)
+        check("PR yolu: kod alanı dışındaki etiket başlangıcı kaçırılır, kod alanı ve `a < b` aynen kalır",
+              "<img" not in nh and "&lt;img src=" in nh and "&lt;a href=" in nh and "&lt;/a>" in nh
+              and "`Collection<Order>`" in nh and "a < b" in nh, nh)
+        ev_issue = {"file": "a.php", "line": 1, "severity": "major", "problem": evil, "required_fix": "<script>x</script> silin."}
+        check("bulgu dökümü ve satır yorumu ham HTML taşımaz",
+              all("<img" not in x and "<script" not in x for x in prv.finding_lines(ev_issue))
+              and "<img" not in prv.inline_comment_text(ev_issue) and "<script" not in prv.inline_comment_text(ev_issue)
+              and "<a href" not in prv._issue_row(ev_issue))
+        check("onay notu bölümleri ham HTML taşımaz; şablonun köşeli parantezi okunur başlığa döner",
+              "<img" not in prv.review_sections(f"**Özet:** {evil}").get("summary", "x<img")
+              and prv.review_sections("**Kabul Kriterleri Kontrolü:**\n- [Paket hataya düşmeyecek]: MET - `F.php:372`")
+              .get("criteria") == "- **Paket hataya düşmeyecek:** karşılandı - `F.php:372`")
+        from agile_sdlc_crew.main import _md_to_html as _m2h
+        wh = _m2h(f"- **Sorun:** {evil}\n\nParagraf <iframe src=x></iframe> [kötü](javascript:alert(1)) "
+                  "[iyi](https://a/b?x=1&y=2) AT&T &nbsp;\n\n<details><summary>Reviewer notu</summary>\n\nmetin\n\n</details>")
+        check("WI yolu (HTML): etiketler kaçırılır, silinmez — <img>/<a>/<iframe> metin olarak kalır",
+              "<img" not in wh and "<iframe" not in wh and "<a href=\"https://evil" not in wh and "&lt;img src=" in wh
+              and "<code>Collection&lt;Order&gt;</code>" in wh and "a &lt; b" in wh, wh)
+        check("WI yolu: yalnız http(s) bağlantı olur; javascript: hedefi düz metin kalır; & kaçırılır, varlık korunur",
+              'href="javascript' not in wh and "kötü (javascript:alert(1))" in wh
+              and '<a href="https://a/b?x=1&amp;y=2">iyi</a>' in wh and "AT&amp;T" in wh and "&nbsp;" in wh, wh)
+        check("WI yolu: kendi şablonlarımızın özniteliksiz etiketleri (details/summary) çalışmaya devam eder",
+              "<details><summary>Reviewer notu</summary>" in wh and "</details>" in wh
+              and "<strong>Sorun:</strong>" in wh)
         from agile_sdlc_crew import pipeline_config as _pcn
         import inspect as _insp
         rsrc = _insp.getsource(prv.run_pr_review)
