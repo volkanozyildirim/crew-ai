@@ -106,11 +106,36 @@ def _no_html(text: str) -> str:
     """İnceleyici metnindeki HAM HTML'i etkisizleştir: kod alanı (`…` / ```…```) DIŞINDAKİ etiket
     başlangıçları `&lt;` olur. Metin LLM çıktısıdır ve PR yazarının kodundan / açıklamasından etkilenir;
     PR yorumu markdown'ı ham HTML'i işler (`<img src=…>` bir izleme pikseli, `<a href=…>` bir oltalama
-    bağlantısı olur). Etiket SİLİNMEZ — `Collection<Order>` okunur kalır; kod alanının içi olduğu gibi
-    durur (orada markdown zaten HTML işlemez, kaçış yazılsa `&lt;` diye görünürdü). `a < b` gibi
+    bağlantısı olur). Etiket SİLİNMEZ — `Collection<Order>` okunur kalır. `a < b` gibi boşluklu
     karşılaştırmalara dokunulmaz. İş kalemi (HTML) yolunda asıl kapı `main._escape_inline`'dır."""
+    # GÜVENLİK KURALI: sonuç, markdown işleyicisinin metni NASIL böldüğüne bağlı olmamalı. İlk sürüm kod
+    # alanının içini HAM bırakıyordu; işleyici aynı metni farklı bölerse (`\`` kaçışlı ters tırnak, farklı
+    # uzunlukta ters tırnak dizisi, tablo hücresi) "kod" sandığımız yer düz metin çıkar ve etiket işlenirdi.
+    # Şimdi HER etiket başlangıcı etkisizleşir; bölme yalnız HANGİ güvenli yazımın seçileceğini belirler:
+    #   · düz metin sandığımız yerde `&lt;`      — kod sayılırsa `&lt;` diye görünür (yalnız görsel kusur)
+    #   · kod sandığımız yerde `<` + U+2060      — hiçbir HTML/markdown ayrıştırıcısında etiket başlatmaz
+    #     (etiket adı `<`'in hemen ardından gelmek zorunda), her bağlamda `<` olarak görünür
+    # Yanlış sınıflandırmanın bedeli görseldir, güvenlik değil. Bedeli: kod alanından kopyalanan `<x…`
+    # görünmez bir karakter taşır (tek tıkla uygulanan ```suggestion bloğu bu fonksiyondan GEÇMEZ).
     parts = _CODE_SPAN_RE.split(text or "")
-    return "".join(p if n % 2 else re.sub(r"<(?=[A-Za-z/!?])", "&lt;", p) for n, p in enumerate(parts))
+    return "".join(_TAG_START_RE.sub("<" + _WJ, p) if n % 2 else _TAG_START_RE.sub("&lt;", p)
+                   for n, p in enumerate(parts))
+
+
+_TAG_START_RE = re.compile(r"<(?=[A-Za-z/!?])")
+_WJ = "⁠"   # WORD JOINER: görünmez, satır kırmaz
+
+
+def _ref(value, n: int = 200) -> str:
+    """Yoruma gömülen KISA alan (dosya yolu, satır, gereksinim / bulgu kimliği): yalnız yol ve kimlikte
+    olağan karakterler kalır. Bu alanlar da güvenilmezdir — dosya adını PR yazarı, kimlikleri LLM verir —
+    ve ters tırnak içinde yazılırlar; ters tırnak, `<`, `>`, `\\` ve `|` kalırsa alan o kod alanından
+    çıkabilir."""
+    return re.sub(r"[^\w./@+\-(),:#=~\[\] ]", "", str(value if value is not None else ""))[:n].strip()
+
+
+def _loc(issue: dict) -> str:
+    return f"`{_ref(_key(issue.get('file', '')))}:{_ref(issue.get('line') or '?', 12)}`"
 
 
 # Yorumda bir bulgunun alanlarına tanınan üst sınırlar (karakter). Bilerek geniş: yorum teknik, eksiksiz ve
@@ -132,20 +157,23 @@ def finding_lines(issue: dict, *, problem_label: str = "Sorun", fix_label: str =
     ev = issue.get("evidence") or {}
     q = " ".join(str(ev.get("quote") or "").split())
     if quote and q:
-        out.append(f"- **Kanıt:** `{_clip(q, QUOTE_MAX).replace('`', chr(39))}`")
-    req = [str(r) for r in (issue.get("requirement_ids") or []) if str(r).strip()]
+        # Alıntı PR'daki koddan gelir (yazarı denetler): hiçbir bağlamda etiket başlatamasın
+        q = _TAG_START_RE.sub("<" + _WJ, _clip(q, QUOTE_MAX).replace("`", "'"))
+        out.append(f"- **Kanıt:** `{q}`")
+    req = [r for r in (_ref(r, 40) for r in (issue.get("requirement_ids") or [])) if r]
     if req:
         out.append(f"- **İlgili gereksinim:** {', '.join(req)}")
     fix = body("required_fix", FIX_MAX)
     if fix:
         out.append(f"- **{fix_label}:** {fix}")
-    own = _key(issue.get("file", ""))
-    targets = [t for t in dict.fromkeys(_key(str(t)) for t in (issue.get("fix_targets") or [])) if t and t != own]
+    own = _ref(_key(issue.get("file", "")))
+    targets = [t for t in dict.fromkeys(_ref(_key(str(t))) for t in (issue.get("fix_targets") or [])) if t and t != own]
     if targets:
         out.append("- **Değişmesi gereken diğer dosyalar:** " + ", ".join(f"`{t}`" for t in targets))
     pre = issue.get("precedent") or {}
     if pre.get("file"):
-        out.append(f"- **Repodaki örnek:** `{_key(pre['file'])}" + (f":{pre['line']}" if pre.get("line") else "") + "`")
+        out.append(f"- **Repodaki örnek:** `{_ref(_key(str(pre['file'])))}"
+                   + (f":{_ref(pre['line'], 12)}" if pre.get("line") else "") + "`")
     return out
 
 
@@ -275,13 +303,13 @@ def review_summary_markdown(*, verdict: str, issues: list[dict], pr_id: int, pr_
     if issues:
         L += ["| # | Önem | Dosya | Sorun | Gerekli düzeltme |", "|---|---|---|---|---|"]
         for it in issues[:20]:
-            loc = it.get("file", "") + (f":{it['line']}" if it.get("line") else "")
-            sev = it.get("severity")
+            loc = _ref(it.get("file", "")) + (f":{_ref(it['line'], 12)}" if it.get("line") else "")
+            sev = _ref(it.get("severity"), 20)
             if it.get("anchor") == "absence":
                 sev = f"{sev} · eksik"
                 loc += " *(satır referansı: eksik olanın ait olduğu yer)*"
-            cell = lambda k: _clip(" ".join(str(it.get(k) or "").split()), 160).replace("|", "/")  # noqa: E731
-            L.append(f"| {it.get('id')} | {sev} | `{loc}` | {cell('problem')} | {cell('required_fix')} |")
+            cell = lambda k: _no_html(_clip(" ".join(str(it.get(k) or "").split()), 160)).replace("|", "/")  # noqa: E731
+            L.append(f"| {_ref(it.get('id'), 20)} | {sev} | `{loc}` | {cell('problem')} | {cell('required_fix')} |")
         L.append("")
         # Tablo yalnız bakış içindir (hücre 160 karakter); eksiksiz döküm altında — kırpılmış bir sorun
         # ya da düzeltme yolu okuyanı yarı yolda bırakır.
@@ -289,12 +317,12 @@ def review_summary_markdown(*, verdict: str, issues: list[dict], pr_id: int, pr_
                for it in issues[:20] for k in ("problem", "required_fix")):
             L.append("### Ayrıntı")
             for it in issues[:20]:
-                loc = it.get("file", "") + (f":{it['line']}" if it.get("line") else "")
-                L += [f"**{it.get('id')} · {it.get('severity')} · `{loc}`**"] + finding_lines(it) + [""]
+                loc = _ref(it.get("file", "")) + (f":{_ref(it['line'], 12)}" if it.get("line") else "")
+                L += [f"**{_ref(it.get('id'), 20)} · {_ref(it.get('severity'), 20)} · `{loc}`**"] + finding_lines(it) + [""]
     elif verdict == "APPROVE":
         L += ["Bloklayan ya da önemli madde bulunmadı.", ""]
     if text_tail:
-        L += ["<details><summary>Reviewer notu</summary>", "", text_tail[:2500], "", "</details>", ""]
+        L += ["<details><summary>Reviewer notu</summary>", "", _no_html(_clip(text_tail, 2500)), "", "</details>", ""]
     if tool:
         L += ["---", f"*Bu PR'ın kodunu bir araç ({tool}) yazdı; inceleme danışma niteliğindedir, oy vermez. "
               f"[PR]({pr_url})*"]
@@ -308,7 +336,7 @@ def inline_comment_text(issue: dict, *, suggestion: dict | None = None) -> str:
     """Satır yorumu. `suggestion` verilirse Azure DevOps'un uygulanabilir
     ```suggestion bloğu eklenir (PR sahibine "Apply changes" butonu çıkar)."""
     absent = issue.get("anchor") == "absence"
-    head = (f"🤖 **[{issue.get('id')}] {str(issue.get('severity', '')).upper()}"
+    head = (f"🤖 **[{_ref(issue.get('id'), 20)}] {_ref(issue.get('severity'), 20).upper()}"
             f"{' — EKSİK' if absent else ''}** (pipeline inceleme katkısı, danışma)\n\n"
             + ("_Bu satırdaki kodda hata yok — eksik olan şey buraya ait._\n\n" if absent else "")
             + f"**Sorun:** {_no_html(_clip(str(issue.get('problem') or ''), PROBLEM_MAX))}")
@@ -1459,8 +1487,8 @@ def parse_other_assessment(text: str) -> list[dict]:
 
 
 def _issue_row(i: dict) -> str:
-    loc = f"`{_key(i.get('file', ''))}:{i.get('line') or '?'}`"
-    return f"{loc} — {_no_html(_clip(' '.join(str(i.get('problem') or '').split()), 260))}"
+    loc = _loc(i)
+    return f"{loc} —{_no_html(_clip(' '.join(str(i.get('problem') or '').split()), 260))}"
 
 
 def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[dict], assessments: list[dict],
@@ -1489,9 +1517,9 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
         # karakterlik "hangi test dosyası, hangi iki senaryo, ne doğrulanacak" tarifi hiçbir yere gitmedi.
         lines += ["", "### Açık bulgular"]
         for n, i in enumerate(blocking, 1):
-            note = f" _(öteki aracın bulgusu `{i['other_ref']}`, doğrulandı)_" if i.get("other_ref") else ""
+            note = f" _(öteki aracın bulgusu `{_ref(i['other_ref'], 40)}`, doğrulandı)_" if i.get("other_ref") else ""
             miss = " · eksik _(satır, eksik olanın ait olduğu yer)_" if i.get("anchor") == "absence" else ""
-            lines += ["", f"**{n}. {i.get('severity')}{miss} · `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**{note}"]
+            lines += ["", f"**{n}. {_ref(i.get('severity'), 20)}{miss} · {_loc(i)}**{note}"]
             lines += finding_lines(i)
         open_refs = {f["ref"].lstrip("#").lower() for f in others if f["status"] in _OPEN}
         if not questions and all((i.get("other_ref") or "").lower().lstrip("#") in open_refs for i in blocking):
@@ -1501,7 +1529,7 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
     if questions:
         lines += ["", "### Yazara sorular", "_İş kaleminin yorumuna dayanıyor, bloklamaz; yanıtınız yeter._"]
         for n, i in enumerate(questions, 1):
-            lines += ["", f"**S{n}. `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**"]
+            lines += ["", f"**S{n}. {_loc(i)}**"]
             lines += finding_lines(i, problem_label="Soru", fix_label="Yanıta göre yapılacak")
     if others:
         by = {}
@@ -1516,8 +1544,8 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
         for v in ("wrong", "wrongly_closed", "conflicting", "ignores_decision", "outdated", "partly"):
             for a in by.get(v, []):
                 f = known.get(a["ref"], {})
-                loc = f" `{_key(f.get('file', ''))}:{f.get('line')}`" if f.get("file") else ""
-                lines.append(f"- **{OTHER_VERDICTS[v]}** — `{a['ref']}`{loc}: {a['reason']}")
+                loc = f" {_loc(f)}" if f.get("file") else ""
+                lines.append(f"- **{OTHER_VERDICTS[v]}** — `{_ref(a['ref'], 40)}`{loc}: {a['reason']}")
         if by.get("valid"):
             lines.append(f"- **Doğru:** {len(by['valid'])} bulgusu doğrulandı (tekrar yazılmadı).")
         missed = [i for i in blocking if not i.get("other_ref")]
@@ -1542,7 +1570,7 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
         # yapıyor ("kalan maddelerin hepsi minor: …"); yerini ve nasıl yapılacağını söylemeden anmak yarım bilgi.
         lines += ["", "### Bloklamayan notlar", "_İsteğe bağlı iyileştirmeler; onayı etkilemez._"]
         for n, i in enumerate(notes, 1):
-            lines += ["", f"**N{n}. `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**"]
+            lines += ["", f"**N{n}. {_loc(i)}**"]
             lines += finding_lines(i, problem_label="Not", fix_label="Öneri")
     if checks and not blocking and not questions:
         lines += ["", "_Bu not bilgi amaçlıdır; yanıt ya da işlem gerektirmez._"]
@@ -1627,20 +1655,20 @@ def review_checks(*, files: list[str], not_reviewed: list[str] | None = None, wo
                   incremental: tuple | None = None) -> list[str]:
     """Onay notundaki "Yapılan kontroller" satırları — yalnız GERÇEKTEN yapılanlar; model metninden değil
     koşunun kendi olgularından (bağlama ne girdiyse). Sığmayıp incelenmeyen dosya saklanmaz."""
-    names = ", ".join(f"`{_key(f)}`" for f in files[:8]) + (f" +{len(files) - 8} dosya" if len(files) > 8 else "")
+    names = ", ".join(f"`{_ref(_key(f))}`" for f in files[:8]) + (f" +{len(files) - 8} dosya" if len(files) > 8 else "")
     scope = (f"`{incremental[0]}` sonrası değişen {incremental[1]} dosyadan {len(files)} tanesi (artımlı)"
              if incremental else f"değişen {len(files)} dosya")
     out = [f"**Kapsam:** {scope} incelendi" + (f" — {names}" if names else "")]
     if not_reviewed:
         out.append(f"⚠️ **İncelenmeyen:** {len(not_reviewed)} dosya bağlama sığmadı, bu not onları kapsamaz — "
-                   + ", ".join(f"`{_key(f)}`" for f in not_reviewed[:8])
+                   + ", ".join(f"`{_ref(_key(f))}`" for f in not_reviewed[:8])
                    + (f" +{len(not_reviewed) - 8} dosya" if len(not_reviewed) > 8 else ""))
     if work_item_id:
         out.append(f"**İş kalemi uyumu:** #{work_item_id} gereksinimleri ve kabul kriterleriyle karşılaştırıldı "
                    "(eksik / hatalı / kapsam dışı değişiklik)")
     b = build or {}
     if b and (b.get("effective") or b.get("result")) == "succeeded":
-        out.append(f"**Build:** `{b.get('definition')}` #{b.get('build_id')} geçti"
+        out.append(f"**Build:** `{_ref(b.get('definition'))}` #{_ref(b.get('build_id'), 20)} geçti"
                    + (" — ⚠️ PR'ın eski bir hâline ait" if b.get("stale") else ""))
     m = re.search(r"# TARGET REPO RULES \(([^)\n]*?) on `", repo_ctx or "")
     if m:
