@@ -10743,6 +10743,86 @@ def test_pr_review_tracking():
         check("var olan özet: iş kalmadıysa kapatılır; insanın seçtiği kapalı duruma dokunulmaz; yeni bulguyla yeniden açılır",
               statuses(fz14) == [("status", 1, "fixed")] and statuses(fz15) == []
               and ("status", 1, "active") in fz16.calls, str((fz14.calls, fz15.calls, fz16.calls)))
+        # ── Yorumlar teknik, eksiksiz ve yol gösterici olmalı — kullanıcı, 2026-12-01 ──
+        # İş #299 (channel #47352): özet tablosu bulguyu 220 karakterde "…de test ed" diye kesti, düzeltme
+        # yolunu hiç göstermedi; bulgu öteki aracın thread'inde olduğundan satır yorumu da yazılmadı.
+        p299 = ("İş kalemi \"İki Operation'a Cosmos mağazası testi\" istiyor, ancak SetZpl için hiç test eklenmemiş. "
+                "PR açıklamasında SetZplTest geçiyor ama PR'da bu dosya yok. Cosmos dalı da 'Order lines not found' "
+                "erken dönüşü de test edilmiyor.")
+        f299 = ("app/Test/Operations/SetZplTest.php dosyasını ekleyin ve içine Cosmos entegratörlü mağaza ile iki test "
+                "yazın. (1) Sipariş satırları varken: Orkestra setZpl cevabı success/message/details.line_codes "
+                "alanlarıyla exception'sız dönmeli ve package_transactions kaydı yazılmalı. (2) Sipariş satırları "
+                "yokken: erken dönüş exception atmadan success=false ve 'Order lines not found' döndürmeli.")
+        i299 = {"id": "R1", "file": "app/Operations/SetZpl.php", "line": 39, "severity": "major", "anchor": "absence",
+                "key": "setzpl-cosmos-test-missing", "problem": p299, "required_fix": f299, "basis": "requirement",
+                "other_ref": "abb5ea1f", "requirement_ids": ["AC2"],
+                "evidence": {"file": "app/Operations/SetZpl.php", "line": 39, "quote": "if ($store->isCosmos()) {"},
+                "fix_targets": ["app/Operations/SetZpl.php", "/app/Test/Operations/SetZplTest.php"],
+                "precedent": {"file": "app/Test/Operations/IntegrationCancelOrderTest.php", "line": 88, "quote": "x"}}
+        check("kırpma cümle sınırında: yarım sözcük bırakmaz, sığan metne dokunmaz",
+              prv._clip(p299, 220).endswith("bu dosya yok. …") and prv._clip(p299, 5000) == p299
+              and prv._clip("tek uzun cümle hiç nokta içermiyor ve sözcük sınırında kesilmeli", 30) == "tek uzun cümle hiç nokta …")
+        fl = prv.finding_lines(i299)
+        check("bulgu dökümü eksiksiz: sorun tam, kanıt, gereksinim, düzeltme yolu tam, öteki dosyalar, repodaki örnek",
+              p299 in fl[0] and any("`if ($store->isCosmos()) {`" in x for x in fl) and "- **İlgili gereksinim:** AC2" in fl
+              and any(x == f"- **Nasıl düzeltilir:** {f299}" for x in fl)
+              and "- **Değişmesi gereken diğer dosyalar:** `app/Test/Operations/SetZplTest.php`" in fl
+              and "- **Repodaki örnek:** `app/Test/Operations/IntegrationCancelOrderTest.php:88`" in fl, str(fl))
+        tech = prv.finding_lines({"problem": "`Collection<Order>` dönüyor, `<?php` başlığı yok.\n```php\n$a = 1;\n```",
+                                  "required_fix": ""})
+        check("bulgu dökümü teknik metni bozmaz (<...> silinmez), olmayan alan yazılmaz, çok satır madde içinde kalır",
+              "`Collection<Order>`" in tech[0] and "`<?php`" in tech[0] and "\n  ```php\n  $a = 1;" in tech[0]
+              and len(tech) == 1, str(tech))
+        s299 = prv.tracked_summary_markdown(verdict="CHANGES_REQUIRED", issues=[i299], others=others, assessments=asm[:1],
+                                            pr_id=47352, work_item_id="79581", files=3, head="d5a2e70")
+        check("#299: özet bulguyu KESMEZ ve düzeltme yolunu taşır (tablo yok, madde dökümü var)",
+              "erken dönüşü de test edilmiyor." in s299 and f299 in s299 and "| Önem | Yer | Sorun |" not in s299
+              and "**1. major · eksik" in s299 and "`app/Operations/SetZpl.php:39`**" in s299
+              and "öteki aracın bulgusu `abb5ea1f`, doğrulandı" in s299, s299)
+        q1 = {"id": "R6", "file": "app/I.php", "line": 4, "severity": "question", "key": "q", "basis": "interpretation",
+              "problem": "`$orderNumber` her zaman iade numarası mı?", "required_fix": "Evetse dokunmayın; değilse `$incrementId` kullanın."}
+        m1 = {"id": "R7", "file": "app/M.php", "line": 74, "severity": "minor", "key": "m", "basis": "code",
+              "problem": "`getDetailCode()` int döndürüyor, parametre `string`.", "required_fix": "Parametre tipini `int` yapın."}
+        sq = prv.tracked_summary_markdown(verdict="QUESTIONS", issues=[q1, m1], others=[], assessments=[], pr_id=1,
+                                          work_item_id="1", files=1, head="abc", minors=True)
+        check("soru: tam metin + yanıta göre ne yapılacağı", "**S1. `app/I.php:4`**" in sq
+              and "- **Soru:** `$orderNumber` her zaman iade numarası mı?" in sq
+              and "- **Yanıta göre yapılacak:** Evetse dokunmayın; değilse `$incrementId` kullanın." in sq)
+        check("bloklamayan not: yer + not + öneri özetin sonunda; ayar kapalıyken yazılmaz",
+              "### Bloklamayan notlar" in sq and "**N1. `app/M.php:74`**" in sq and "- **Öneri:** Parametre tipini `int` yapın." in sq
+              and sq.index("### Bloklamayan notlar") > sq.index("### Yazara sorular")
+              and "Bloklamayan notlar" not in prv.tracked_summary_markdown(
+                  verdict="QUESTIONS", issues=[q1, m1], others=[], assessments=[], pr_id=1, work_item_id="1", files=1, head="abc"))
+        fz17 = FakeAz()
+        res17 = prv.sync_review(fz17, "channel", 7, "", summary="s", issues=[m1], file_bodies={}, reviewed=set(),
+                                changed_since=None, state=empty, head="h", others=[], assessments=[])
+        check("bloklamayan not tek başına özet yazdırmaz, thread açtırmaz", fz17.calls == [] and not res17["action"])
+        inl = prv.inline_comment_text(i299)
+        check("satır yorumu: sorun + gereksinim + öteki dosyalar + düzeltme yolu, hepsi tam",
+              f"**Sorun:** {p299}" in inl and "**İlgili gereksinim:** AC2" in inl and f"**Nasıl düzeltilir:** {f299}" in inl
+              and "SetZplTest.php`" in inl and "MAJOR — EKSİK" in inl and "Kanıt" not in inl, inl)
+        inl_s = prv.inline_comment_text({**i299, "required_fix": "`==` yerine `===` kullanın; çağıranlar etkilenmez."},
+                                        suggestion={"code": "if ($a === $b) {", "line_start": 39, "line_end": 39})
+        check("satır yorumu: öneri bloğu düzeltme yolunun YERİNE geçmez, ikisi de yazılır",
+              "**Nasıl düzeltilir:** `==` yerine `===` kullanın; çağıranlar etkilenmez." in inl_s
+              and "```suggestion\nif ($a === $b) {\n```" in inl_s
+              and inl_s.index("Nasıl düzeltilir") < inl_s.index("```suggestion"))
+        rs = prv.review_summary_markdown(verdict="CHANGES_REQUIRED", issues=[i299], pr_id=1, pr_url="u", work_item_id="1", files=1)
+        check("araç/izlemesiz özet: tablo bakış içindir, eksiksiz döküm 'Ayrıntı' altında",
+              "| R1 | major · eksik |" in rs and "### Ayrıntı" in rs and f299 in rs and "test ed |" not in rs, rs)
+        long_reason = "Fivepost.php:936 her denemeyi logluyor. " * 20
+        pa = prv.parse_other_assessment('OTHER_REVIEWER_JSON:\n```json\n{"assessments": [{"ref": "abb5ea1f", '
+                                        f'"verdict": "partly", "reason": "{long_reason.strip()}"}}]}}\n```')
+        check("ikinci görüş gerekçesi 600 karakterde kesilmez", len(pa[0]["reason"]) > 700 and pa[0]["reason"].endswith("logluyor."))
+        crit = "\n".join(f"- **Kriter {i}:** MET. `app/F{i}.php:{i}` satırında karşılanıyor, testi `F{i}Test.php:1`." for i in range(40))
+        check("onay notu: uzun kabul kriteri dökümü kesilmez", prv.review_sections(f"**Kabul Kriterleri Kontrolü:**\n{crit}\n\n**İş Uyumu:**\n-")
+              .get("criteria", "").count("karşılandı") == 40)
+        check("yönerge: sorun ve düzeltme yolu için içerik çıtası + ikinci görüşte 'ne yapmalı'",
+              '"problem": posted VERBATIM' in _rd + _rt["review_pr_task"]["expected_output"]
+              and "concrete input, state or call path that triggers it" in _rt["review_pr_task"]["expected_output"]
+              and "a direction the developer can follow WITHOUT asking you" in _rt["review_pr_task"]["expected_output"]
+              and "**Summary:**" in _rt["review_pr_task"]["expected_output"]
+              and "what the developer should actually do about it" in prv.review_contract_block(prior={}, others=others, incremental=None))
         from agile_sdlc_crew import pipeline_config as _pcn
         import inspect as _insp
         rsrc = _insp.getsource(prv.run_pr_review)

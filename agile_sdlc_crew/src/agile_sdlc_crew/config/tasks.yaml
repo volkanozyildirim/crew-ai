@@ -810,6 +810,10 @@ review_pr_task:
     **Acceptance Criteria Check:**
     - [Criterion 1]: MET / UNMET - [explanation]
     - [Criterion 2]: MET / UNMET - [explanation]
+    (One line per criterion. MET: cite the file:line that satisfies it and the
+    test that proves it. UNMET: say exactly what is missing and where it
+    belongs — the file/function in this repository, or which other repository
+    or team owns it.)
 
     **Business Alignment:**
     - Met requirements: [list]
@@ -822,6 +826,13 @@ review_pr_task:
 
     **Unrelated Changes:**
     - [list or "None"]
+
+    **Summary:**
+    [3-6 sentences, technical: what the change does mechanically (which
+    function now behaves how), what you verified and by what means (tests,
+    callers, contracts — with file:line), and what remains open and where. No
+    praise, no generic statements; a reader must learn something concrete from
+    every sentence.]
 
     **Issue List (structured, JSON):**
     List EVERY concrete problem as one item. severity rules:
@@ -864,6 +875,29 @@ review_pr_task:
     verification does NOT block the PR; it is posted as a non-blocking comment.
     So fill them accurately or your objection will be ignored:
 
+    - "problem": posted VERBATIM as a comment the developer reads without your
+      reasoning in front of them, so it must be technical and complete on its
+      own. State, in this order: (1) WHAT is wrong, naming the exact symbol —
+      `Class::method`, variable, column, config key; (2) HOW it fails: the
+      concrete input, state or call path that triggers it ("when `$orderLines`
+      is empty…", "called from `X::y()` with a null `$id`…"); (3) the
+      CONSEQUENCE someone will observe — the wrong value and where it is written,
+      the exception type, the request that fails, the record or log that goes
+      missing; (4) for a requirement gap, which requirement and exactly what is
+      absent. 2-5 sentences. Banned: vague wording that names no mechanism ("may
+      cause problems", "is not ideal", "should be reviewed", "could be
+      improved"). If you cannot name the trigger and the consequence, you have
+      not found a defect yet — look again or drop it.
+    - "required_fix": a direction the developer can follow WITHOUT asking you
+      anything. Name the file and the function to change, what to change it to,
+      and the behaviour expected afterwards. When a test is missing, name the
+      test file, each test case, and what each one asserts. When more than one
+      fix is acceptable, give the recommended one first and say why. When the
+      fix reaches other places (callers, config, migration, documentation), list
+      them. For a question (an item that rests on your reading of the work
+      item), say exactly which answer you need and what the developer should do
+      for each possible answer. Never write only "fix it", "verify", "review",
+      "consider" or "document it" — say what, where, and how.
     - "requirement_ids": the FR/TR/AC ids from the requirements this issue
       violates. Use ONLY ids that actually exist in the requirements. An issue
       with no requirement id is treated as a preference, not a defect. Do NOT
