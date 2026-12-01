@@ -10881,6 +10881,69 @@ def test_pr_review_tracking():
         check("WI yolu: kendi şablonlarımızın özniteliksiz etiketleri (details/summary) çalışmaya devam eder",
               "<details><summary>Reviewer notu</summary>" in wh and "</details>" in wh
               and "<strong>Sorun:</strong>" in wh)
+        # ── Silinen özet geri gelmez; iş kalemine PR başına bir kez yazılır — kullanıcı, 2026-12-01 ──
+        # İş #301 (channel #47352): elle silinen özet 45 dk sonraki push'ta yeniden yazıldı, WI #79581'e
+        # ikinci "değişiklik gerekli" yorumu düştü.
+        gone = {"id": 50, "status": "active", "comments": [{"isDeleted": True, "author": {"id": me}}]}
+        check("silinen özet izi: PAT sahibinin silinmiş GENEL yorumu, canlı özet yokken",
+              prv.tempo_state([gone], me)["summary_deleted"] is True
+              and prv.tempo_state([gone] + threads[:1], me)["summary_deleted"] is False        # canlı özet var
+              and prv.tempo_state([{**gone, "comments": [{"isDeleted": True, "author": {"id": "baskasi"}}]}], me)["summary_deleted"] is False
+              and prv.tempo_state([{**gone, "threadContext": {"filePath": "/a.php"}}], me)["summary_deleted"] is False
+              and prv.tempo_state([gone], "")["summary_deleted"] is False)
+        fz18 = FakeAz()
+        wi_calls.clear()
+        res18 = prv.sync_review(fz18, "channel", 47352, "79581", summary=cov_summ, issues=cov, file_bodies={},
+                                reviewed=set(), changed_since=None, state=empty, head="df61493", others=others,
+                                assessments=asm[:1], summary_deleted=True)
+        check("#301: silinen özet, yeni Tempo bulgusu yokken YENİDEN YAZILMAZ; iş kalemine de yazılmaz",
+              not [c for c in fz18.calls if c[0] == "add"] and res18["suppressed"] and not res18["pr_summary"]
+              and wi_calls == [], fz18.calls)
+        fz19, fz20, fz21 = FakeAz(), FakeAz(), FakeAz()
+        r19 = prv.sync_review(fz19, "c", 7, "", summary=note, issues=[], file_bodies={}, reviewed=set(), changed_since=None,
+                              state=empty, head="h", others=[], assessments=[], approve_note=True, summary_deleted=True)
+        r20 = prv.sync_review(fz20, "c", 7, "", summary="s", issues=[issues[5]], file_bodies={}, reviewed=set(),
+                              changed_since=None, state=empty, head="h", others=[], assessments=[], summary_deleted=True)
+        kept_only = {"findings": {fp_open: st["findings"][fp_open]}, "summary": None}
+        r21 = prv.sync_review(fz21, "c", 7, "", summary="s", issues=[issues[0]], file_bodies={}, reviewed=set(),
+                              changed_since=None, state=kept_only, head="h", others=[], assessments=[], summary_deleted=True)
+        check("silinen özet: onay notu, eski soru ve zaten açık duran bulgu onu geri getirmez",
+              fz19.calls == [] and r19["suppressed"] and fz20.calls == [] and r20["suppressed"]
+              and fz21.calls == [] and r21["suppressed"] and r21["kept"] == 1, str((fz19.calls, fz20.calls, fz21.calls)))
+        fz22 = FakeAz()
+        r22 = prv.sync_review(fz22, "c", 7, "", summary="s", issues=[issues[3]], file_bodies={}, reviewed=set(),
+                              changed_since=None, state=empty, head="h", others=[], assessments=[], summary_deleted=True)
+        check("silinen özet: bu koşuda YENİ bir Tempo bulgusu çıkarsa geri gelir (yeni bilgi)",
+              ("add", None, "s") in fz22.calls and r22["inline"] == 1 and not r22["suppressed"] and r22["pr_summary"])
+
+        class WiAz(FakeAz):
+            def __init__(self, comments, complete=True, boom=False):
+                super().__init__()
+                self._c, self._ok, self._boom = comments, complete, boom
+
+            def get_work_item_comments_all(self, wid, max_items=1000):
+                if self._boom:
+                    raise RuntimeError("503")
+                return self._c, self._ok
+        html7 = ("<h3>&#128269; Tempo İnceleme — PR #7</h3><p><strong>Durum:</strong> Değişiklik gerekli</p>"
+                 "<p><em>Tempo — PR İnceleme (danışma) · son incelenen commit: abc1234 · tempo-review-summary</em></p>")
+        seen = []
+        for az in (WiAz([{"metin": html7}]), WiAz([{"metin": html7.replace("PR #7<", "PR #70<")}]),
+                   WiAz([{"metin": "<p>insan yorumu PR #7</p>"}]), WiAz([], complete=False), WiAz([], boom=True)):
+            wi_calls.clear()
+            prv.sync_review(az, "c", 7, "77", summary="s", issues=[issues[3]], file_bodies={}, reviewed=set(),
+                            changed_since=None, state=empty, head="h", others=[], assessments=[])
+            seen.append(list(wi_calls))
+        check("iş kalemine PR başına BİR kez: bu PR'ın Tempo özeti varsa yazılmaz; başka PR (#70) / insan yorumu engellemez",
+              seen[0] == [] and seen[1] == ["77"] and seen[2] == ["77"], str(seen))
+        check("iş kalemi yorumları eksik okunduysa yazılmaz (tekrar riski); hiç okunamadıysa yazılır (ilk bildirim kaybolmasın)",
+              seen[3] == [] and seen[4] == ["77"], str(seen))
+        import inspect as _i2
+        _srv_src = (Path(prv.__file__).parent / "server.py").read_text(encoding="utf-8")
+        check("silinme kararı iş kaydına dayanır: koşu özet yazdıysa kayda geçer, inceleme önceki kaydı doğrular",
+              '"summary": bool((res.get("posted") or {}).get("pr_summary"))' in _srv_src
+              and '_payload(j).get("summary", True)' in _i2.getsource(prv.run_pr_review)
+              and "summary_deleted=summary_deleted" in _i2.getsource(prv.run_pr_review))
         from agile_sdlc_crew import pipeline_config as _pcn
         import inspect as _insp
         rsrc = _insp.getsource(prv.run_pr_review)

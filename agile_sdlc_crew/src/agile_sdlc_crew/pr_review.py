@@ -999,6 +999,21 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
         except Exception:  # noqa: BLE001
             me = ""
     state = tempo_state(threads, me) if tracked else {"findings": {}, "summary": None, "commit": ""}
+    # Özeti bir insan silmiş mi? İki koşul birlikte: PR'da PAT sahibinin silinmiş genel yorumu VAR ve
+    # Tempo bu PR'a daha önce gerçekten özet YAZMIŞ (iş kaydı). İkincisi olmadan PAT sahibinin kendi
+    # elle yazıp sildiği bir yorum da "silinen özet" sayılırdı. Kayıt okunamazsa silinmemiş sayılır.
+    summary_deleted = False
+    if state.get("summary_deleted"):
+        try:
+            summary_deleted = any(
+                str(j.get("pr_id") or "") == str(pid) and j.get("repo_name") == rname
+                and j.get("status") == "completed" and int(j.get("id") or 0) != int(job_id or 0)
+                and _payload(j).get("post") and _payload(j).get("summary", True)   # eski kayıtta alan yok
+                for j in db.pr_review_jobs(days=90))
+        except Exception as e:  # noqa: BLE001
+            log.info(f"  Önceki inceleme kayıtları okunamadı ({e}) — özet silinmemiş sayıldı")
+        if summary_deleted:
+            log.info("  PR'daki Tempo özeti silinmiş — yeni Tempo bulgusu olmadıkça yeniden yazılmayacak")
     others = other_reviewer_findings(threads) if human and _pc.get("CREW_PR_REVIEW_OTHER_BOT") else []
     discussion = ""
     if human and _pc.get("CREW_PR_REVIEW_DISCUSSION"):
@@ -1127,7 +1142,8 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
         posted = sync_review(client, rname, pid, work_item_id, summary=summary, issues=issues,
                              file_bodies=file_bodies, reviewed=set(_key(f) for f in files),
                              changed_since=changed_since, state=state, head=head, others=others,
-                             assessments=assessments, approve_note=note) if post else \
+                             assessments=assessments, approve_note=note,
+                             summary_deleted=summary_deleted) if post else \
             {"pr_summary": False, "inline": 0, "wi": False, "suggestions": 0}
     else:
         summary = review_summary_markdown(verdict=verdict, issues=issues, pr_id=pid, pr_url=pr_url,
@@ -1313,7 +1329,15 @@ def tempo_state(threads: list[dict], me: str = "") -> dict:
     """PR'daki Tempo izleri: bulgu thread'leri (parmak izi → durum), tek özet thread'i, son incelenen commit.
     `me` (PAT sahibi) verilirse yalnız onun yazdığı yorumlar sayılır — bir insanın alıntısı Tempo'nun değil."""
     findings, summary, commit = {}, None, ""
+    deleted_general = False
     for t in threads or []:
+        # PAT sahibinin yazdığı, dosyaya bağlı OLMAYAN ve ilk yorumu SİLİNMİŞ thread: silinen yorumun
+        # içeriği gelmez (işaret okunamaz), bu yüzden tek başına "özet silindi" demek değildir —
+        # çağıran, Tempo'nun bu PR'a daha önce özet yazdığını iş kaydından doğrular (run_pr_review).
+        raw = [c for c in t.get("comments") or [] if c.get("commentType") != "system"]
+        if (me and raw and raw[0].get("isDeleted") and not _thread_loc(t)[0]
+                and (raw[0].get("author") or {}).get("id") == me):
+            deleted_general = True
         cms = _live_comments(t)
         if not cms:
             continue
@@ -1335,7 +1359,25 @@ def tempo_state(threads: list[dict], me: str = "") -> dict:
             "file": path, "line": line, "text": _plain(body)[:400],
             "human_replied": bool(_human_comments(cms[1:])),
         }
-    return {"findings": findings, "summary": summary, "commit": commit}
+    return {"findings": findings, "summary": summary, "commit": commit,
+            "summary_deleted": deleted_general and summary is None}
+
+
+def wi_has_review_comment(client, work_item_id, pid) -> bool | None:
+    """İş kaleminde bu PR için Tempo inceleme özeti zaten var mı? True / False; None = bilinmiyor
+    (yorumlar okunamadı). İş #301: silinen PR özeti yeniden yazılınca iş kalemi #79581'e ikinci kez
+    "değişiklik gerekli" düştü — iş kalemine PR başına BİR kez yazılır (kullanıcı, 2026-12-01)."""
+    try:
+        comments, complete = client.get_work_item_comments_all(int(work_item_id))
+    except Exception as e:  # noqa: BLE001
+        log.info(f"  WI yorumları okunamadı ({e})")
+        return None
+    pat = re.compile(rf"PR #{int(pid)}\b")
+    for c in comments or []:
+        txt = _plain(c.get("metin") or "")
+        if SUMMARY_MARK in txt and pat.search(txt):
+            return True
+    return False if complete else True   # binlerce yorumlu işte bulunamadı: "var" say, tekrar yazma
 
 
 def other_reviewer_findings(threads: list[dict]) -> list[dict]:
@@ -1704,7 +1746,7 @@ def _mask(text: str) -> str:
 def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, issues: list[dict],
                 file_bodies: dict, reviewed: set[str], changed_since: set[str] | None, state: dict, head: str,
                 others: list[dict], assessments: list[dict], wi: bool = True,
-                approve_note: bool = False) -> dict:
+                approve_note: bool = False, summary_deleted: bool = False) -> dict:
     """PR'ı bu incelemeyle EŞİTLE (yeniden yazma değil):
     · yeni bloklayan bulgu → satır yorumu (parmak izli); aynı bulgu zaten açıksa dokunulmaz
     · öteki aracın zaten yazdığı ve doğrulanan bulgu tekrar yazılmaz
@@ -1716,7 +1758,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
     · öteki aracın hatalı/eskimiş/yanlış kapatılmış/çelişen bulgusuna kendi thread'inde bir kez ikinci görüş"""
     from agile_sdlc_crew.main import _add_wi_comment
     posted = {"pr_summary": False, "inline": 0, "kept": 0, "resolved": 0, "reopened": 0, "assess": 0,
-              "wi": False, "suggestions": 0, "covered": 0, "note": False, "action": False}
+              "wi": False, "suggestions": 0, "covered": 0, "note": False, "action": False, "suppressed": False}
     head7 = (head or "")[:7]
     found = state.get("findings") or {}
     open_other = {f["ref"].lstrip("#") for f in others if f["status"] in _OPEN}
@@ -1729,6 +1771,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
     # Yazarın TEMPO'ya karşı yapacağı iş: Tempo'nun kendi izlediği (açık / yeniden açılan / yeni) bloklayan
     # bulgular. Öteki aracın açık thread'inde duran bulgu orada izlenir; insanın yanıtlayıp kapattığı karardır.
     own_open = 0
+    new_own = 0   # bu koşuda YENİ ortaya çıkan (ya da geri gelen) kendi bulgusu — silinen özeti geri getirebilen tek şey
     for fp, it in current.items():
         if it.get("severity") not in INLINE_SEVERITIES:
             continue
@@ -1742,6 +1785,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                 own_open += 1
             elif not ex["human_replied"]:
                 own_open += 1
+                new_own += 1
                 try:
                     client.reply_to_pr_thread(rname, pid, ex["thread_id"], _mask(
                                               f"🔁 `{head7}` commit'inde bu sorun yeniden görünüyor.\n\n"
@@ -1753,6 +1797,7 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                     log.info(f"  Thread yeniden açılamadı ({ex['thread_id']}): {e}")
             continue
         own_open += 1   # yeni bulgu: satıra sığmasa / yazılamasa da özette durur, iş yine yazarındır
+        new_own += 1
         if new_posts >= MAX_INLINE_COMMENTS:
             continue
         try:
@@ -1814,6 +1859,12 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
             if action != is_open:   # insanın seçtiği kapalı durum (closed / wontFix) iş yokken değiştirilmez
                 client.set_pr_thread_status(rname, pid, summ["thread_id"], "active" if action else "fixed")
             posted["pr_summary"] = True
+        elif summary_deleted and not new_own:
+            # Özeti bir insan SİLMİŞ: aynı içerik her push'ta geri gelmez. Geri getiren tek şey bu koşuda
+            # yeni ortaya çıkan (ya da geri gelen) bir Tempo bulgusudur — o gerçekten yeni bilgidir. İş #301:
+            # channel #47352'de silinen özet 45 dakika sonraki push'ta yeniden yazıldı.
+            posted["suppressed"] = True
+            log.info("  Özet daha önce silinmiş ve yeni Tempo bulgusu yok — yeniden yazılmadı")
         elif worth or approve_note:
             res = client.add_pr_comment(rname, pid, _mask(summary))
             posted["pr_summary"] = True
@@ -1827,11 +1878,16 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                 except Exception as e:  # noqa: BLE001
                     log.info(f"  Özet thread'i kapatılamadı: {e}")
             if worth and work_item_id and wi and any(i.get("severity") in INLINE_SEVERITIES for i in issues):
-                try:
-                    _add_wi_comment(client, work_item_id, _mask(summary))
-                    posted["wi"] = True
-                except Exception as e:  # noqa: BLE001
-                    log.info(f"  WI yorumu yazılamadı: {e}")
+                # İş kalemine PR başına BİR kez: özet yeniden açılsa da (silinmişti, yeni bulgu çıktı) ikinci
+                # yorum düşmez. Yorumlar okunamazsa yazılır — ilk bildirimin kaybolması tekrarından kötüdür.
+                if wi_has_review_comment(client, work_item_id, pid):
+                    log.info(f"  WI #{work_item_id}'de bu PR için Tempo özeti zaten var — yeniden yazılmadı")
+                else:
+                    try:
+                        _add_wi_comment(client, work_item_id, _mask(summary))
+                        posted["wi"] = True
+                    except Exception as e:  # noqa: BLE001
+                        log.info(f"  WI yorumu yazılamadı: {e}")
         else:
             log.info("  Bloklayan bulgu / soru / öteki araç düzeltmesi yok — özet yazılmadı")
     except Exception as e:  # noqa: BLE001
