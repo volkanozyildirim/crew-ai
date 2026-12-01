@@ -2646,8 +2646,11 @@ def _run_pr_review_job(job_id: int, wi: str, pr_id, repo: str, post: bool, last_
         from agile_sdlc_crew.pr_review import run_pr_review
         res = run_pr_review(work_item_id=wi, pr_id=pr_id, repo_name=repo, job_id=job_id, post=post,
                             last_commit=last_commit)
+        # "summary": bu koşu PR'a özet yazdı / güncelledi mi — sonraki koşu, özet PR'da yoksa onu bir insanın
+        # sildiğini buradan anlar (pr_review.run_pr_review) ve yeni bulgu olmadıkça yeniden yazmaz.
         db.update_job(job_id, job_payload=_json.dumps({"post": bool(post), "auto": auto, "head": res.get("head", ""),
-                                                       "verdict": res.get("verdict")}))
+                                                       "verdict": res.get("verdict"),
+                                                       "summary": bool((res.get("posted") or {}).get("pr_summary"))}))
         db.complete_job(job_id)
         pipeline_log.info(f"PR-review #{job_id}{' (push)' if auto else ''}: PR #{res.get('pr_id')} "
                           f"{res.get('verdict')} {res.get('issues')} madde, yorum {res.get('posted')}")
