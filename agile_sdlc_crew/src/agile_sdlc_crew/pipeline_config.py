@@ -989,6 +989,13 @@ SCHEMA: list[dict] = [
         "default": True,
         "desc": "İnceleme bloklayan bulgu olmadan onayla biterse PR'a tek bir özet yorumu yazılır: yapılan kontroller (kapsam, iş kalemi uyumu, build, ekip kuralları, ana dal sözleşmeleri), kabul kriteri dökümü ve değerlendirme. Thread kapalı açılır (işlem gerektirmez); iş kalemine yazılmaz. Kapalıyken onaylanan PR'a hiçbir şey yazılmaz. İş #295: inceleme onayladı, PR'da iz kalmadı — 'bir şey yapılmadı gibi' göründü.",
     },
+    {
+        "key": "CREW_PR_REVIEW_NOTE_MINORS",
+        "label": "PR İnceleme · bloklamayan notlar özette",
+        "type": "bool",
+        "default": True,
+        "desc": "Bloklamayan (minor) maddeler özet yorumunun sonunda 'Bloklamayan notlar' başlığıyla yer, açıklama ve öneriyle listelenir. Ayrı thread açtırmaz, özeti 'çözülecek' yapmaz, tek başına özet yazdırmaz. Kapalıyken minor maddeler yalnız iş kaydında kalır. Neden: değerlendirme metni 'kalan maddelerin hepsi minor' diye bunlara atıf yapıyor ama yerini ve nasıl yapılacağını söylemiyordu.",
+    },
     # ── Scrum islevleri — Faz 6: backlog refinement ──
     {
         "key": "CREW_BACKLOG_REFINEMENT",

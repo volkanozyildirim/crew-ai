@@ -84,6 +84,57 @@ def _plain(html: str) -> str:
     return re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", s)).strip()
 
 
+def _clip(text: str, n: int) -> str:
+    """Metni en çok `n` karaktere indir — CÜMLE (yoksa sözcük) sınırında, sonuna " …" koyarak.
+    Düz `[:n]` kesimi iş #299'da bulguyu "…erken dönüşü de test ed" diye yarım bıraktı: PR'a ve iş
+    kalemine giden yorum yarım cümleyle bitti. Sınırlar geniştir; kesim olağan değil, emniyet."""
+    s = (text or "").strip()
+    if len(s) <= n:
+        return s
+    head = s[:n]
+    cut = max(head.rfind(". "), head.rfind("! "), head.rfind("? "), head.rfind(".\n"))
+    if cut < n * 0.5:
+        cut = head.rfind(" ")
+        return (head[:cut] if cut > 0 else head).rstrip(" ,;:") + " …"
+    return head[:cut + 1] + " …"
+
+
+# Yorumda bir bulgunun alanlarına tanınan üst sınırlar (karakter). Bilerek geniş: yorum teknik, eksiksiz ve
+# yol gösterici olmalı (kullanıcı, 2026-12-01) — inceleyicinin yazdığı açıklama ve düzeltme yolu kırpılmaz.
+PROBLEM_MAX, FIX_MAX, QUOTE_MAX = 2000, 2500, 400
+
+
+def finding_lines(issue: dict, *, problem_label: str = "Sorun", fix_label: str = "Nasıl düzeltilir",
+                  quote: bool = True) -> list[str]:
+    """Bir bulgunun EKSİKSİZ dökümü (madde satırları): sorun, kanıt, gereksinim, düzeltme yolu, değişecek
+    dosyalar, repodaki örnek. Özet ve iş kalemi yorumunda kullanılır — orada kod görünümü yoktur, okuyan
+    yalnız bu metinle sorunu anlayıp düzeltebilmelidir. Olmayan alan yazılmaz."""
+    def body(key: str, n: int) -> str:
+        # _plain DEĞİL: o `<...>` etiketlerini siler ve `Collection<Order>`, `<?php` gibi teknik metni bozar.
+        # Çok satırlı metin (kod bloğu dahil) madde içinde kalsın diye devam satırları girintilenir.
+        return _clip(str(issue.get(key) or ""), n).replace("\n", "\n  ")
+
+    out = [f"- **{problem_label}:** {body('problem', PROBLEM_MAX) or '—'}"]
+    ev = issue.get("evidence") or {}
+    q = " ".join(str(ev.get("quote") or "").split())
+    if quote and q:
+        out.append(f"- **Kanıt:** `{_clip(q, QUOTE_MAX).replace('`', chr(39))}`")
+    req = [str(r) for r in (issue.get("requirement_ids") or []) if str(r).strip()]
+    if req:
+        out.append(f"- **İlgili gereksinim:** {', '.join(req)}")
+    fix = body("required_fix", FIX_MAX)
+    if fix:
+        out.append(f"- **{fix_label}:** {fix}")
+    own = _key(issue.get("file", ""))
+    targets = [t for t in dict.fromkeys(_key(str(t)) for t in (issue.get("fix_targets") or [])) if t and t != own]
+    if targets:
+        out.append("- **Değişmesi gereken diğer dosyalar:** " + ", ".join(f"`{t}`" for t in targets))
+    pre = issue.get("precedent") or {}
+    if pre.get("file"):
+        out.append(f"- **Repodaki örnek:** `{_key(pre['file'])}" + (f":{pre['line']}" if pre.get("line") else "") + "`")
+    return out
+
+
 _RESOLVED = {"fixed", "closed", "wontFix", "byDesign"}
 
 
@@ -215,8 +266,17 @@ def review_summary_markdown(*, verdict: str, issues: list[dict], pr_id: int, pr_
             if it.get("anchor") == "absence":
                 sev = f"{sev} · eksik"
                 loc += " *(satır referansı: eksik olanın ait olduğu yer)*"
-            L.append(f"| {it.get('id')} | {sev} | `{loc}` | {it.get('problem', '')[:160]} | {it.get('required_fix', '')[:160]} |")
+            cell = lambda k: _clip(" ".join(str(it.get(k) or "").split()), 160).replace("|", "/")  # noqa: E731
+            L.append(f"| {it.get('id')} | {sev} | `{loc}` | {cell('problem')} | {cell('required_fix')} |")
         L.append("")
+        # Tablo yalnız bakış içindir (hücre 160 karakter); eksiksiz döküm altında — kırpılmış bir sorun
+        # ya da düzeltme yolu okuyanı yarı yolda bırakır.
+        if any(len(str(it.get(k) or "")) > 160 or (it.get("evidence") or {}).get("quote")
+               for it in issues[:20] for k in ("problem", "required_fix")):
+            L.append("### Ayrıntı")
+            for it in issues[:20]:
+                loc = it.get("file", "") + (f":{it['line']}" if it.get("line") else "")
+                L += [f"**{it.get('id')} · {it.get('severity')} · `{loc}`**"] + finding_lines(it) + [""]
     elif verdict == "APPROVE":
         L += ["Bloklayan ya da önemli madde bulunmadı.", ""]
     if text_tail:
@@ -237,13 +297,22 @@ def inline_comment_text(issue: dict, *, suggestion: dict | None = None) -> str:
     head = (f"🤖 **[{issue.get('id')}] {str(issue.get('severity', '')).upper()}"
             f"{' — EKSİK' if absent else ''}** (pipeline inceleme katkısı, danışma)\n\n"
             + ("_Bu satırdaki kodda hata yok — eksik olan şey buraya ait._\n\n" if absent else "")
-            + f"{issue.get('problem', '')}")
+            + f"**Sorun:** {_clip(str(issue.get('problem') or ''), PROBLEM_MAX)}")
+    # Yol gösterici ek bilgi: hangi gereksinim, başka hangi dosya değişmeli, repoda örneği nerede.
+    # Kanıt alıntısı yazılmaz — yorum zaten o satırın üstünde durur.
+    extra = [ln[2:] for ln in finding_lines(issue, quote=False)[1:] if not ln.startswith("- **Nasıl düzeltilir:**")]
+    fix = _clip(str(issue.get("required_fix") or ""), FIX_MAX)
+    if extra:
+        head += "\n\n" + "\n\n".join(extra)
     if suggestion and suggestion.get("code") is not None:
         # Bos blok = "bu satirlari sil" (Azure DevOps'un Apply'i bunu destekler).
+        # Öneri bloğu düzeltmenin YERİNE geçmez: tek tıkla uygulanacak satırları verir; neden ve başka neye
+        # dokunulacağı `required_fix`te yazılıdır, o da gösterilir.
         _c = suggestion["code"]
         _label = "**Önerilen düzeltme** (bu satırları siler):" if not _c.strip() else "**Önerilen düzeltme:**"
-        return f"{head}\n\n{_label}\n\n```suggestion\n{_c}\n```"
-    return f"{head}\n\n**Önerilen düzeltme:** {issue.get('required_fix', '') or '—'}"
+        how = f"\n\n**Nasıl düzeltilir:** {fix}" if fix else ""
+        return f"{head}{how}\n\n{_label}\n\n```suggestion\n{_c}\n```"
+    return f"{head}\n\n**Nasıl düzeltilir:** {fix or '—'}"
 
 
 def _numbered(lines: list[str], start: int = 1) -> list[str]:
@@ -1011,7 +1080,8 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
         summary = tracked_summary_markdown(
             verdict=verdict, issues=issues, others=others, assessments=assessments, pr_id=pid,
             work_item_id=work_item_id or "?", files=len(files), head=head, build=build_info,
-            incremental=inc, checks=checks, review_text=text if note else "")
+            incremental=inc, checks=checks, review_text=text if note else "",
+            minors=bool(_pc.get("CREW_PR_REVIEW_NOTE_MINORS")))
         posted = sync_review(client, rname, pid, work_item_id, summary=summary, issues=issues,
                              file_bodies=file_bodies, reviewed=set(_key(f) for f in files),
                              changed_since=changed_since, state=state, head=head, others=others,
@@ -1344,8 +1414,12 @@ def review_contract_block(*, prior: dict, others: list[dict], incremental: tuple
                 '"other_ref": "<its ref>" — it is already on the PR and will not be posted again. Leave '
                 '"other_ref" empty for everything it did not raise: those are what it MISSED.',
                 "After REVIEW_ISSUES_JSON output:\nOTHER_REVIEWER_JSON:\n```json\n"
-                '{"assessments": [{"ref": "<ref as listed>", "verdict": "<verdict>", "reason": "<Turkish, '
-                '1-2 sentences, with file:line>"}]}\n```\nAssess every listed finding.']
+                '{"assessments": [{"ref": "<ref as listed>", "verdict": "<verdict>", "reason": "<Turkish; see '
+                'below>"}]}\n```\nAssess every listed finding. Each "reason" is posted as a reply in that '
+                "finding's thread, so write it for the developer: which part of the claim holds and which does "
+                "not, with the file:line that proves it, and — unless the verdict is valid — what the developer "
+                "should actually do about it (nothing, a different fix, or which part still needs fixing). "
+                "2-4 sentences."]
     return "\n".join(out)
 
 
@@ -1366,19 +1440,19 @@ def parse_other_assessment(text: str) -> list[dict]:
         ref = str(a.get("ref") or "").strip().lower()
         if v in OTHER_VERDICTS and ref:
             out.append({"ref": ref.lstrip("#"),
-                        "verdict": v, "reason": str(a.get("reason") or "").strip()[:600]})
+                        "verdict": v, "reason": _clip(str(a.get("reason") or ""), 1500)})
     return out
 
 
 def _issue_row(i: dict) -> str:
     loc = f"`{_key(i.get('file', ''))}:{i.get('line') or '?'}`"
-    return f"{loc} — {_plain(i.get('problem', ''))[:260]}"
+    return f"{loc} — {_clip(' '.join(str(i.get('problem') or '').split()), 260)}"
 
 
 def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[dict], assessments: list[dict],
                              pr_id, work_item_id: str, files: int, head: str, build: dict | None = None,
                              incremental: tuple | None = None, checks: list[str] | None = None,
-                             review_text: str = "") -> str:
+                             review_text: str = "", minors: bool = False) -> str:
     """Tek özet thread'inin metni (her koşuda yerinde güncellenir).
 
     `checks` verilirse (onay notu) ve bloklayan bulgu / soru yoksa yapılan kontroller ile inceleyicinin
@@ -1396,11 +1470,15 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
         lines.append(f"**Build:** `{build.get('definition')}` {build.get('effective') or build.get('status')}"
                      + (" (eski commit)" if build.get("stale") else ""))
     if blocking:
-        lines += ["", "### Açık bulgular", "| Önem | Yer | Sorun |", "|---|---|---|"]
-        for i in blocking:
+        # Tablo değil madde dökümü: tablo hücresi 220 karakterde kesiliyordu ve düzeltme yolu HİÇ yoktu.
+        # İş #299: tek bulgu öteki aracın thread'inde izlendiği için satır yorumu da yazılmadı — 384
+        # karakterlik "hangi test dosyası, hangi iki senaryo, ne doğrulanacak" tarifi hiçbir yere gitmedi.
+        lines += ["", "### Açık bulgular"]
+        for n, i in enumerate(blocking, 1):
             note = f" _(öteki aracın bulgusu `{i['other_ref']}`, doğrulandı)_" if i.get("other_ref") else ""
-            lines.append(f"| {i.get('severity')} | `{_key(i.get('file', ''))}:{i.get('line') or '?'}` | "
-                         f"{_plain(i.get('problem', ''))[:220].replace('|', '/')}{note} |")
+            miss = " · eksik _(satır, eksik olanın ait olduğu yer)_" if i.get("anchor") == "absence" else ""
+            lines += ["", f"**{n}. {i.get('severity')}{miss} · `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**{note}"]
+            lines += finding_lines(i)
         open_refs = {f["ref"].lstrip("#").lower() for f in others if f["status"] in _OPEN}
         if not questions and all((i.get("other_ref") or "").lower().lstrip("#") in open_refs for i in blocking):
             # sync_review bu durumda özeti KAPALI yazar (iş #299): metin de nedenini söylesin
@@ -1408,7 +1486,9 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
                           "amaçlıdır, ayrıca yanıt ya da işlem gerektirmez._"]
     if questions:
         lines += ["", "### Yazara sorular", "_İş kaleminin yorumuna dayanıyor, bloklamaz; yanıtınız yeter._"]
-        lines += [f"- {_issue_row(i)}" for i in questions]
+        for n, i in enumerate(questions, 1):
+            lines += ["", f"**S{n}. `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**"]
+            lines += finding_lines(i, problem_label="Soru", fix_label="Yanıta göre yapılacak")
     if others:
         by = {}
         for a in assessments:
@@ -1442,6 +1522,15 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
             lines += ["", "### Kabul kriterleri", sec["criteria"]]
         if sec.get("summary"):
             lines += ["", "### Değerlendirme", sec["summary"]]
+    notes = [i for i in issues if i.get("severity") == "minor"] if minors else []
+    if notes:
+        # Bloklamaz, thread açtırmaz, özeti "çözülecek" yapmaz — ama değerlendirme metni bunlara atıf
+        # yapıyor ("kalan maddelerin hepsi minor: …"); yerini ve nasıl yapılacağını söylemeden anmak yarım bilgi.
+        lines += ["", "### Bloklamayan notlar", "_İsteğe bağlı iyileştirmeler; onayı etkilemez._"]
+        for n, i in enumerate(notes, 1):
+            lines += ["", f"**N{n}. `{_key(i.get('file', ''))}:{i.get('line') or '?'}`**"]
+            lines += finding_lines(i, problem_label="Not", fix_label="Öneri")
+    if checks and not blocking and not questions:
         lines += ["", "_Bu not bilgi amaçlıdır; yanıt ya da işlem gerektirmez._"]
     lines += ["", "---", f"*Tempo — PR İnceleme (danışma) · son incelenen commit: {head7} · {SUMMARY_MARK}*"]
     return "\n".join(lines)
@@ -1451,7 +1540,7 @@ _SECTION_HEAD_RE = re.compile(r"^\*\*([^*\n]{2,80}?):\*\*[ \t]*(.*)$")
 _SECTION_END_RE = re.compile(r"^\s*(REVIEW_ISSUES_JSON|OTHER_REVIEWER_JSON|REVIEW_DECISION)\b")
 _SECTION_KINDS = (("criteria", re.compile(r"kabul\s+kriter|acceptance\s+criteria", re.I)),
                   ("summary", re.compile(r"^\s*(özet|summary)\s*$", re.I)))
-_SECTION_CAPS = {"criteria": 2500, "summary": 1200}
+_SECTION_CAPS = {"criteria": 6000, "summary": 3000}
 # İş #296 (PR #47373): görev metni "add_pr_comment ile yorum yaz" diyordu, ajanın öyle bir aracı yok —
 # özetine "bu ortamda yorum ekleyecek bir araç yoktu, gönderemedim; pipeline göndermeli" yazdı ve bu
 # cümleler ekip arkadaşının PR'ına gitti. Yönerge düzeltildi; bu süzgeç ikinci katman: inceleyicinin
@@ -1610,8 +1699,9 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
                 own_open += 1
                 try:
                     client.reply_to_pr_thread(rname, pid, ex["thread_id"], _mask(
-                                              f"🔁 `{head7}` commit'inde bu sorun yeniden görünüyor: "
-                                              f"{_plain(it.get('problem', ''))[:400]}\n\n*Tempo — PR İnceleme*"))
+                                              f"🔁 `{head7}` commit'inde bu sorun yeniden görünüyor.\n\n"
+                                              + "\n".join(finding_lines(it, quote=False))
+                                              + "\n\n*Tempo — PR İnceleme*"))
                     client.set_pr_thread_status(rname, pid, ex["thread_id"], "active")
                     posted["reopened"] += 1
                 except Exception as e:  # noqa: BLE001
