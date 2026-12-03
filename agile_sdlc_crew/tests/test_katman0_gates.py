@@ -16337,6 +16337,128 @@ def test_upsec_cache_and_auto():
         ut._track_rows, ut._team_for_area = saved["rows"], saved["team"]
 
 
+def test_scan_tree_and_tool_left():
+    """core, 2026-11-03: işler açılırken paylaşımlı klon 4,5 ay eski bir dalda duruyordu ve tarama çalışma
+    ağacını okudu → 5 dosya hiç işe girmedi. Ayrıca aracın bilerek bıraktığı 32 constructor promotion yeri
+    iş kapandıktan sonra her taramada 'otomatik' diye geri geliyordu."""
+    print("\n[ST] tarama ağacı (origin ucu) + aracın bilerek bıraktığı yerler")
+    import subprocess as sp
+    from agile_sdlc_crew.quality import php_modern as pm
+
+    def git(cwd, *a):
+        return sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", *a],
+                      cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td).resolve()
+        origin, seed, clone = td / "origin.git", td / "seed", td / "repos" / "core"
+        git(td, "init", "-q", "--bare", "-b", "main", str(origin))
+        git(td, "clone", "-q", str(origin), str(seed))
+        (seed / "a.php").write_text("<?php // v1\n")
+        git(seed, "add", "-A"); git(seed, "commit", "-q", "-m", "v1"); git(seed, "push", "-q", "origin", "HEAD:main")
+        clone.parent.mkdir(parents=True)
+        git(td, "clone", "-q", str(origin), str(clone))
+        git(clone, "remote", "set-head", "origin", "main")
+        git(clone, "checkout", "-q", "-b", "feature/66687")                      # klon eski bir dalda park edilmiş
+        (clone / "old.php").write_text("<?php // yalnız eski dalda\n")
+        git(clone, "add", "-A"); git(clone, "commit", "-q", "-m", "dal işi")
+        (seed / "a.php").write_text("<?php // v2\n"); (seed / "new.php").write_text("<?php // main'de yeni\n")
+        git(seed, "add", "-A"); git(seed, "commit", "-q", "-m", "v2"); git(seed, "push", "-q", "origin", "HEAD:main")
+        tip = git(seed, "rev-parse", "HEAD")
+        none: set = set()
+
+        with pm.scan_tree(clone, force=True, running_repos=none) as (tree, info):
+            inside = (tree / "new.php").exists() and not (tree / "old.php").exists() and "v2" in (tree / "a.php").read_text()
+            check("klon eski dalda: origin ucunun GEÇİCİ kopyası taranır (çalışma ağacı değil), fetch yapılmış",
+                  tree != clone and inside and info.get("sha") == tip and info.get("source") == "origin/main"
+                  and "feature/66687" in info.get("note", "") and "skipped" not in info, str(info))
+            check("geçici ağacın yaprak adı repo adıdır (parmak izi / önbellek adı değişmez) ve HEAD = origin ucu",
+                  tree.name == "core" and pm._head_sha(tree) == tip and pm.SCAN_TREE_PREFIX in str(tree))
+            tmp_parent = tree.parent
+        check("çıkışta geçici ağaç silinir; klonun dalına ve dosyalarına dokunulmaz",
+              not tmp_parent.exists() and git(clone, "rev-parse", "--abbrev-ref", "HEAD") == "feature/66687"
+              and (clone / "old.php").exists() and len(git(clone, "worktree", "list").splitlines()) == 1)
+
+        git(clone, "checkout", "-q", "main")                                      # varsayılan dalda ama geride
+        with pm.scan_tree(clone, force=True, running_repos=none) as (tree, info):
+            check("klon varsayılan dalda ve temiz: yerinde ileri sarılır ve yerinde taranır",
+                  tree == clone and info.get("updated") == 1 and info.get("sha") == tip and (clone / "new.php").exists(), str(info))
+        (clone / "a.php").write_text("<?php // sahnelenmiş, commit edilmemiş\n")
+        with pm.scan_tree(clone, force=True, running_repos=none) as (tree, info):
+            check("klonda commit edilmemiş değişiklik: geçici kopya taranır, değişiklik yerinde kalır",
+                  tree != clone and "v2" in (tree / "a.php").read_text() and "commit edilmemiş" in info.get("note", "")
+                  and "sahnelenmiş" in (clone / "a.php").read_text(), str(info))
+        git(clone, "checkout", "-q", "--", "a.php")
+        with pm.scan_tree(clone, force=True, running_repos={"core"}) as (tree, info):
+            check("o repoda koşan iş var: çalışma ağacı okunmaz, geçici kopya taranır",
+                  tree != clone and "koşan bir iş" in info.get("note", ""), str(info))
+
+        (seed / "a.php").write_text("<?php // v3\n")
+        git(seed, "add", "-A"); git(seed, "commit", "-q", "-m", "v3"); git(seed, "push", "-q", "origin", "HEAD:main")
+        with pm.scan_tree(clone, fetch=False, running_repos=none) as (tree, info):
+            check("alım (fetch=False): origin'e gidilmez — kullanıcının gördüğü uç doğrulanır, klon ileri sarılmaz",
+                  tree == clone and info.get("sha") == tip and "v2" in (clone / "a.php").read_text(), str(info))
+
+        dead = Path(tempfile.mkdtemp(prefix=f"{pm.SCAN_TREE_PREFIX}999999-"))    # ölmüş süreçten kalan ağaç
+        git(clone, "worktree", "add", "-q", "--detach", str(dead / "core"), tip)
+        git(clone, "checkout", "-q", "feature/66687")
+        with pm.scan_tree(clone, fetch=False, running_repos=none) as (tree, info):
+            check("ölmüş süreçten kalan geçici ağaç sonraki taramada temizlenir",
+                  not dead.exists() and tree != clone and len(git(clone, "worktree", "list").splitlines()) == 2)
+        check("origin'i olmayan depo (yerel / test) olduğu gibi taranır",
+              next(iter([t for t, _i in [pm.scan_tree(seed.parent, fetch=False).__enter__()]])) == seed.parent)
+
+        calls = []
+
+        @pm.scan_scoped
+        def scoped():
+            tree, _info = pm.enter_scan_tree(clone, fetch=False)
+            calls.append(tree)
+            return tree.exists()
+        check("scan_scoped: geçici ağaç fonksiyon içinde yaşar, dönünce kapanır; kapsam dışında klon döner",
+              scoped() is True and not calls[0].exists() and calls[0] != clone
+              and pm.enter_scan_tree(clone, fetch=False)[0] == clone)
+
+    # ── aracın bilerek bıraktığı yerler ──
+    rules = pm.load_rules()
+    tools = pm.tool_rules(rules)
+    cfg = {"pack_sp": 3, "pack_files": 5, "grace_days": 3}
+    hit = lambda rule, f: {"rule": rule, "file": f, "line": 1, "text": "x", "module": pm.module_of(f)}  # noqa: E731
+    hits = [hit("ctor_promotion", "app/Ekol/GetStockResponse.php"), hit("ctor_promotion", "app/New/Fresh.php"),
+            hit("sensitive_parameter", "app/Integration/Hepsijet.php")]
+    done_at = 1e9 - 30 * 86400
+    bi = {"php_modern:core:ctor_promotion:app/Ekol/GetStockResponse.php": {"wi": 77528, "state": "Done", "closed_at": done_at},
+          "php_modern:core:sensitive_parameter:app/Integration/Hepsijet.php": {"wi": 77527, "state": "Done", "closed_at": done_at}}
+    kw = dict(repo="core", board_index=bi, now=1e9, cfg=cfg, tool_rules=tools)
+    g, sk, _ = pm.build_groups({"hits": hits}, rules, "8.2", tool_done=lambda: {77528, 77527}, **kw)
+    by = {x.findings[0].rule: x for x in g}
+    check("ön koşul: constructor promotion araç kuralı ve blok düzeyinde; SensitiveParameter satır-yerel",
+          "ctor_promotion" in tools and not {r.key: r for r in rules}["ctor_promotion"].line_local
+          and {r.key: r for r in rules}["sensitive_parameter"].line_local)
+    check("#77528: araç işi tamamlandıktan sonra hâlâ görülen blok düzeyi yer yeniden 'otomatik' önerilmez",
+          [s for s in sk if s["reason"] == f"{pm.TOOL_LEFT} #77528"] and len(by["ctor_promotion"].files) == 1
+          and by["ctor_promotion"].files[0] == "app/New/Fresh.php", str((sk, [x.files for x in g])))
+    check("satır-yerel kuralın geri gelen yeri (yeni kod) otomatik kalır",
+          by["sensitive_parameter"].recurring_of == 77527 and not by["sensitive_parameter"].needs_human)
+    g2, sk2, _ = pm.build_groups({"hits": hits}, rules, "8.2", tool_done=lambda: set(), **kw)
+    check("araç o işi tamamlamadıysa (elle kapatılmış iş) yer yeniden önerilir",
+          not sk2 and len({x.findings[0].rule: x for x in g2}["ctor_promotion"].files) == 2)
+
+    def boom():
+        raise RuntimeError("db yok")
+    g3, sk3, _ = pm.build_groups({"hits": hits}, rules, "8.2", tool_done=boom, **kw)
+    g4, sk4, _ = pm.build_groups({"hits": hits}, rules, "8.2", **kw)
+    check("iş kayıtları okunamazsa / verilmezse eski davranış: yeniden önerilir",
+          not sk3 and not sk4 and len({x.findings[0].rule: x for x in g3}["ctor_promotion"].files) == 2)
+    src = Path(pm.__file__).read_text(encoding="utf-8")
+    from agile_sdlc_crew.quality import modern as _md, upgrade as _up
+    check("tarama / alım girişlerinin hepsi origin ucunu okur (php, çok dilli, yükseltme, Rector kapsamı)",
+          all(hasattr(f, "__wrapped__") for f in (pm.scan, pm.take, pm.rector_scope_for, _md.scan, _md.take, _up.scan, _up.take))
+          and src.count("enter_scan_tree(root, fetch=False)") == 1 and "enter_scan_tree(repo_root)" in src
+          and "enter_scan_tree(root, fetch=False)" in Path(_md.__file__).read_text(encoding="utf-8")
+          and "pm.enter_scan_tree(root, fetch=False)" in Path(_up.__file__).read_text(encoding="utf-8"))
+
+
 def main():
     print("Katman 0 kapıları — regresyon testleri")
     print("=" * 62)
@@ -16455,7 +16577,7 @@ def main():
               test_tool_fix_quiet_comments, test_tool_fix_build_gate, test_stale_team_status,
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
-              test_upsec_cache_and_auto):
+              test_upsec_cache_and_auto, test_scan_tree_and_tool_left):
         try:
             t()
         except Exception as e:

@@ -317,6 +317,15 @@ def pr_review_jobs(days: int = 14) -> list[dict]:
         return list(cur.fetchall() or [])
 
 
+def modern_fix_done_wis() -> set[int]:
+    """Araç düzeltmesi (modern_fix) işi TAMAMLANMIŞ iş kalemleri. Teknik borç taraması, aracın bir yeri
+    bilerek bıraktığını buradan anlar: iş tamamlandı ama bulgu hâlâ duruyor."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT work_item_id FROM jobs WHERE job_kind='modern_fix' AND status='completed'")
+        return {int(r["work_item_id"]) for r in cur.fetchall() or [] if str(r.get("work_item_id") or "").isdigit()}
+
+
 def delete_job(job_id: int):
     """Job ve step'lerini sil."""
     with get_conn() as conn:

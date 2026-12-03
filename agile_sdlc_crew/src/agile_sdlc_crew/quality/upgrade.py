@@ -1641,6 +1641,7 @@ def _prepare(repo: str, lang: str, deps, root) -> tuple[dict, Path]:
     return cfg, root
 
 
+@pm.scan_scoped
 def scan(client, repo: str, lang: str, *, to: str | None = None, team: str = "", force: bool = False, deps=None,
          index=None, root=None, read=None, yml_files=None, app_map_cache: dict | None = None, scan_fn=None,
          head_sha_fn=None, probe_fn=None, resolver=None) -> dict:
@@ -1651,7 +1652,9 @@ def scan(client, repo: str, lang: str, *, to: str | None = None, team: str = "",
     cfg, root = _prepare(repo, lang, deps, root)
     repo = root.name
     label = modern.LANGS[lang]["label"]
-    fresh = pm.freshen_clone(root, force=force) if cfg.get("freshen", True) and scan_fn is None else {}
+    # Taranan ağaç origin'in varsayılan dalının ucu (klon başka daldaysa geçici kopyası) — pm.scan_tree
+    root, fresh = (pm.enter_scan_tree(root, force=force) if cfg.get("freshen", True) and scan_fn is None
+                   else (root, {}))
     pl = plan(client, repo, lang, to, deps=deps, index=index, root=root, read=read, yml_files=yml_files,
               app_map_cache=app_map_cache, resolver=resolver)
     out = {"repo": repo, "lang": lang, "label": label, "version": pl["current"], "current": pl["current"],
@@ -1707,6 +1710,7 @@ def scan(client, repo: str, lang: str, *, to: str | None = None, team: str = "",
     return out
 
 
+@pm.scan_scoped
 def take(client, repo: str, lang: str, group_ids: list[str], *, to: str | None = None, team: str = "",
          sprint: str = "", deps=None, index=None, root=None, read=None, yml_files=None,
          app_map_cache: dict | None = None, scan_fn=None, head_sha_fn=None, probe_fn=None) -> dict:
@@ -1721,6 +1725,8 @@ def take(client, repo: str, lang: str, group_ids: list[str], *, to: str | None =
         cfg, root = _prepare(repo, lang, deps, root)
         repo = root.name
         label = modern.LANGS[lang]["label"]
+        if cfg.get("freshen", True) and scan_fn is None:   # taramanın okuduğu uçla aynı ağaç; güncelleme yok
+            root, _fresh = pm.enter_scan_tree(root, fetch=False)
         pl = plan(client, repo, lang, to, deps=deps, index=index, root=root, read=read, yml_files=yml_files,
                   app_map_cache=app_map_cache)
         if not pl["current"]:

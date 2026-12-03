@@ -703,7 +703,7 @@ SCHEMA: list[dict] = [
         "label": "Teknik borç · taramadan önce klonu güncelle",
         "type": "bool",
         "default": True,
-        "desc": "Modernleştirme taraması yerel klonu okur; açıkken taramadan önce klon origin'in varsayılan dalına ileri sarılır (yalnız fast-forward, en sık 5 dakikada bir). Klon başka daldaysa, izlenen dosyada değişiklik varsa ya da o repoda koşan iş varsa dokunulmaz ve kart 'sonuçlar eski olabilir' der.",
+        "desc": "Tarama her zaman origin'in varsayılan dalının ucunu okur. Açıkken klon varsayılan dalda ve temizse yerinde ileri sarılır (yalnız fast-forward, en sık 5 dakikada bir) ve yerinde taranır; klon başka daldaysa, izlenen dosyada değişiklik varsa ya da o repoda koşan iş varsa klona dokunulmaz, origin ucunun geçici bir kopyası taranır (kart 'origin/main ucundan tarandı' der). Yalnız origin'e ulaşılamazsa 'sonuçlar eski olabilir' uyarısı çıkar. Kapalıyken çalışma ağacı olduğu gibi taranır. Neden: 2026-11-03'te core işleri, klon 4,5 ay eski bir dalda dururken açıldı; 5 dosya hiç işe girmedi.",
     },
     {
         "key": "CREW_TECHDEBT_RECTOR",

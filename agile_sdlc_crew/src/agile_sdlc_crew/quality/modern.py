@@ -472,7 +472,9 @@ _CACHE: dict[tuple, dict] = {}
 
 def _hits(root: Path, lang: str, version: str, force: bool) -> tuple[list[dict], list[str], str]:
     sha = php_modern._head_sha(root)
-    key = (str(root), lang, version, sha)
+    # Geçici tarama ağacının yolu her çağrıda değişir: commit biliniyorsa anahtar repo adıdır (aynı commit
+    # = aynı içerik); bilinmiyorsa (git deposu değil) yol — iki ayrı dizin birbirinin sonucunu almasın.
+    key = (root.name if sha else str(root), lang, version, sha)
     if not force and key in _CACHE and time.time() - _CACHE[key]["at"] < 3600:
         c = _CACHE[key]
         return c["hits"], c["errors"], sha
@@ -509,6 +511,7 @@ def _rules_with_generics(lang: str, hits: list[dict]) -> list[php_modern.Rule]:
     return rules
 
 
+@php_modern.scan_scoped
 def scan(client, repo: str, lang: str, *, team: str = "", force: bool = False, deps=None) -> dict:
     if lang == "php":
         return {**php_modern.scan(client, repo, team=team, force=force, deps=deps), "lang": "php"}
@@ -518,6 +521,8 @@ def scan(client, repo: str, lang: str, *, team: str = "", force: bool = False, d
     cfg = deps.cfg()
     root = php_modern._root(cfg, repo, deps)
     repo = root.name
+    # Taranan ağaç origin'in varsayılan dalının ucu (klon başka daldaysa geçici kopyası) — php_modern.scan_tree
+    root, fresh = php_modern.enter_scan_tree(root, force=force) if cfg.get("freshen", True) else (root, {})
     if lang not in detect_langs(root):
         raise ValueError(f"{repo} bir {LANGS[lang]['label']} reposu değil")
     try:
@@ -525,7 +530,6 @@ def scan(client, repo: str, lang: str, *, team: str = "", force: bool = False, d
     except Exception:  # noqa: BLE001
         index = {}
     tv = target(client, repo, root, lang, index=index)
-    fresh = php_modern.freshen_clone(root, force=force) if cfg.get("freshen", True) else {}
     out = {"repo": repo, "lang": lang, "label": LANGS[lang]["label"], "version": tv["version"], "freshen": fresh,
            "version_source": tv["source"], "images": tv["images"], "auto": [], "infra": [], "human": [],
            "rules": {}, "skipped": [], "skipped_counts": {}, "errors": [], "files": 0, "adoption": {}}
@@ -563,6 +567,7 @@ def scope_of(lang: str, repo: str, g) -> dict:
     return {"lang": lang, "repo": repo, "scope": scope}
 
 
+@php_modern.scan_scoped
 def take(client, repo: str, lang: str, group_ids: list[str], *, team: str = "", sprint: str = "", deps=None) -> dict:
     """Seçilenleri 'Teknik borç' story'si altında Task olarak aç. Go/Python otomatik işleri
     araç-düzeltme işine (modern_fix), diğerleri pipeline'a kuyruklanır. `sprint`: seçilen sprint
@@ -578,6 +583,8 @@ def take(client, repo: str, lang: str, group_ids: list[str], *, team: str = "", 
         cfg = deps.cfg()
         root = php_modern._root(cfg, repo, deps)
         repo = root.name
+        if cfg.get("freshen", True):   # taramanın okuduğu uçla aynı ağaç; alım güncelleme yapmaz
+            root, _fresh = php_modern.enter_scan_tree(root, fetch=False)
         tv = target(client, repo, root, lang, index=build_index(client))
         if not tv["version"]:
             raise ValueError(f"Hedef {LANGS[lang]['label']} sürümü bilinmiyor")
