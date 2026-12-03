@@ -2176,7 +2176,8 @@ function renderModern(){
   const pct=tp+up?Math.round(100*tp/(tp+up)):null;
   const fr=r.freshen||{};
   const frNote=fr.updated?` · yerel klon ${fr.updated} commit güncellendi`
-    :(fr.skipped&&!fr.recent?` · <span style="color:var(--warning)" title="${esc(fr.skipped)}">klon güncellenemedi — sonuçlar eski olabilir</span>`:'');
+    :(fr.skipped&&!fr.recent?` · <span style="color:var(--warning)" title="${esc(fr.skipped)}">klon güncellenemedi — sonuçlar eski olabilir</span>`
+      :(fr.note?` · <span title="${esc(fr.note)}">${esc(fr.source||'origin')} ucundan tarandı</span>`:''));
   const isUp=_tdm.mode==='up'&&!!r.selectable;
   document.getElementById('tdmAdoption').innerHTML=isUp?`${r.files} dosyada bulgu${r.cached?' · önbellek':''}`+frNote:((r.lang&&r.lang!=='php')
     ?`${r.files} dosyada bulgu · hedef ${esc(r.label||'')} ${esc(r.version||'?')} (${esc(r.version_source||'')})`+(r.tool_fix?` · otomatik işleri <b>araç uygular</b> (${r.lang==='go'?'Go modernize':'ruff'}), LLM yalnız inceler`:' · otomatik işleri pipeline developer\'ı uygular')

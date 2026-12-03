@@ -13,8 +13,12 @@ grubu sınıfları, dizi şekli dönen metotlar, `strpos(...) !== false`. Burada
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import json
 import math
+import os
 import threading
 from collections import Counter
 import logging
@@ -526,16 +530,31 @@ def pack_modern(units: list, *, source: str, tool_fix: bool = False, tool_rules:
 def build_groups(scan: dict, rules: list[Rule], version: str | None, *, repo: str, board_index: dict, now: float,
                  cfg: dict, ext_ok=None, source: str = SOURCE, tool_fix: bool = False,
                  tool_rules: set | frozenset = frozenset(), keep_closed=None,
-                 upgrade_lane: bool = False) -> tuple[list, list[dict], dict]:
+                 upgrade_lane: bool = False, tool_done=None) -> tuple[list, list[dict], dict]:
     """(gruplar, atlananlar, kural özeti). Yalnız hedef sürümün sunduğu kurallar; dedup board'dan;
     dosya birimleri Sonar gibi paketlenir, modül birimleri paketlenmez.
     `keep_closed(rule_key) -> str | None`: kapanmış (Done) işi olan birim — dedup 'recurring' dediğinde —
     yeniden açılmasın mı; dönen metin atlama nedenidir (`<neden> #<wi>`). Paketlemeden ÖNCE birim
-    düzeyinde: aynı kuralın yeni dosyası yine yalnız kendi parmak iziyle gruba girer."""
+    düzeyinde: aynı kuralın yeni dosyası yine yalnız kendi parmak iziyle gruba girer.
+    `tool_done() -> {wi, …}`: aracın (modern_fix) işi TAMAMLADIĞI iş kalemleri. Blok/sınıf düzeyindeki bir
+    araç kuralının (`line_local: false`) birimi, böyle bir işten sonra hâlâ görülüyorsa araç onu güvenli
+    bulmayıp BİLEREK bırakmıştır — yeniden "otomatik" önerilmez (TOOL_LEFT). core #77528: 41 dosyalık
+    constructor promotion işinden kalan 32 dosya (29 üretilmiş Ekol SOAP sınıfı + varsayılan değerli 3
+    soyut taban) her taramada "yeniden ortaya çıktı" diye geri geliyordu; yeniden alınsa iş boş dönerdi."""
     from agile_sdlc_crew.quality import dedup, rank
     rules_by_key = {r.key: r for r in applicable(rules, version, upgrade_lane=upgrade_lane)}
     units, summary = _units(scan.get("hits") or [], rules_by_key, repo, source)
     skipped: list[dict] = []
+    _done: list[set] = []
+
+    def _done_set() -> set:
+        if not _done:   # yalnız gerektiğinde, tarama başına bir kez
+            try:
+                _done.append({int(x) for x in (tool_done() or ())})
+            except Exception as e:  # noqa: BLE001 — kayıt okunamazsa eski davranış: yeniden önerilir
+                log.info(f"  araç iş kayıtları okunamadı ({e}) — bırakılan yerler yeniden öneriliyor")
+                _done.append(set())
+        return _done[0]
     live = []
     for u in units:
         fp = u.fingerprints[0]
@@ -548,6 +567,10 @@ def build_groups(scan: dict, rules: list[Rule], version: str | None, *, repo: st
             continue
         if v == "recurring":
             why = keep_closed(u.findings[0].rule) if keep_closed is not None else None
+            if not why and tool_done is not None:
+                r = rules_by_key[u.findings[0].rule]
+                if r.key in tool_rules and not r.line_local and prev in _done_set():
+                    why = TOOL_LEFT
             if why:
                 skipped.append({"fingerprint": fp, "reason": f"{why} #{prev}"})
                 continue
@@ -564,6 +587,15 @@ def build_groups(scan: dict, rules: list[Rule], version: str | None, *, repo: st
     groups = pack_modern(live, source=source, tool_fix=tool_fix, tool_rules=tool_rules)
     groups.sort(key=lambda g: (-g.score, g.fingerprints[0]))
     return groups, skipped, summary
+
+
+TOOL_LEFT = "araç dönüştürmedi (bilerek bırakıldı)"
+
+
+def tool_done_wis() -> set[int]:
+    """Aracın (modern_fix) işi TAMAMLADIĞI iş kalemleri — build_groups'un `tool_done`'u."""
+    from agile_sdlc_crew import db
+    return db.modern_fix_done_wis()
 
 
 # ── Tarama önbelleği ─────────────────────────────────────────────────────
@@ -868,6 +900,172 @@ def freshen_clone(root: Path, *, force: bool = False, running_repos: set[str] | 
         return {"skipped": "güncelleme hatası (ayrıntı sunucu logunda)"}
 
 
+# ── Tarama ağacı: HER ZAMAN origin'in varsayılan dalının ucu ─────────────────────────────────────
+# 2026-11-03, core: işler açılırken paylaşımlı klon `feature/66687` dalında duruyordu (17 Haziran,
+# main'in 159 commit gerisi). freshen_clone "başka dalda" diye atladı, tarama ÇALIŞMA AĞACINI okudu →
+# dört buçuk aylık kod tarandı: `metot(...)` için 8 yerine 4, `str_contains` için 12 yerine 11 dosya işe
+# girdi; eksik 5 dosya sprint kapandıktan sonra "benzer iş" diye yeniden çıktı. Kart "sonuçlar eski
+# olabilir" diye uyarıyordu, ama uyarı yanlış taramayı durdurmuyor.
+# Artık tarama / alım girişleri ağacı buradan alır: klon varsayılan dalda, temiz, origin ucunda ve o repoda
+# koşan iş yoksa yerinde; aksi halde origin ucunun GEÇİCİ worktree'si (klonun dalına / dosyalarına dokunulmaz).
+
+SCAN_TREE_PREFIX = "tempo-scan-"
+_FETCHED: dict[str, float] = {}
+_SCAN_STACK: contextvars.ContextVar = contextvars.ContextVar("tempo_scan_stack", default=None)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _repo_busy(repo: str, running_repos: set[str] | None = None) -> bool:
+    if running_repos is None:
+        try:
+            from agile_sdlc_crew import db
+            running_repos = {str(j.get("repo_name") or "").lower() for j in db.list_running_jobs()}
+        except Exception:  # noqa: BLE001
+            running_repos = set()
+    return repo.lower() in running_repos
+
+
+@contextlib.contextmanager
+def scan_tree(root: Path, *, force: bool = False, fetch: bool = True, running_repos: set[str] | None = None):
+    """Taranacak ağaç ve durum bilgisi: `(yol, bilgi)`.
+
+    `fetch=False` (alım): origin'e gidilmez, klon ileri sarılmaz — kullanıcının gördüğü taramayla aynı
+    uç (son alınan origin ucu) doğrulanır. origin'i olmayan depo (yerel / test) olduğu gibi döner.
+    Geçici ağaç `<tmp>/tempo-scan-<pid>-…/<repo adı>` altındadır (yaprak ad = repo adı: parmak izi ve
+    önbellek adı değişmez), hook'suz ve sembolik bağsız açılır, çıkışta silinir; ölmüş bir süreçten
+    kalan ağaçlar sonraki çağrıda temizlenir."""
+    import shutil
+    import subprocess
+    import tempfile
+    root = Path(root)
+    repo = root.name
+    if not (root / ".git").exists():
+        yield root, {"skipped": "git klonu değil"}
+        return
+
+    def git(*a, timeout=120):
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *a], cwd=str(root),
+                              capture_output=True, text=True, timeout=timeout)
+
+    def tip_of(branch: str) -> str:
+        return git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}").stdout.strip()
+
+    try:
+        head = git("symbolic-ref", "-q", "refs/remotes/origin/HEAD").stdout.strip()
+        branch = head.rsplit("/", 1)[-1] if head else "main"
+        if not tip_of(branch):
+            yield root, {"skipped": f"origin/{branch} yok"}
+            return
+        busy = _repo_busy(repo, running_repos)
+        info = freshen_clone(root, force=force, running_repos={repo.lower()} if busy else set()) if fetch else {}
+        fetch_failed = False
+        if fetch and not busy and "updated" not in info and not info.get("recent"):
+            # freshen yerinde güncelleyemedi (başka dal / kirli ağaç): origin ucunu yine de tazele
+            if force or time.time() - _FETCHED.get(repo, 0) >= FRESHEN_MIN_INTERVAL_S:
+                try:
+                    from agile_sdlc_crew.tools.local_repo import LocalRepoManager
+                    LocalRepoManager(str(root.parent)).set_remote_auth(repo)
+                except Exception:  # noqa: BLE001
+                    pass
+                r = git("fetch", "-q", "origin", branch)
+                if r.returncode == 0:
+                    _FETCHED[repo] = time.time()
+                else:
+                    fetch_failed = True
+                    log.warning(f"⚠️ tarama: {repo} fetch başarısız: {_redact((r.stderr or r.stdout).strip())[:300]}")
+        tip = tip_of(branch)
+        cur = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        here = git("rev-parse", "HEAD").stdout.strip()
+        dirty = bool(git("status", "--porcelain", "--untracked-files=no").stdout.strip())
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"⚠️ tarama: {repo} klon durumu okunamadı: {_redact(str(e))[:300]}")
+        yield root, {"skipped": "klon durumu okunamadı (ayrıntı sunucu logunda)"}
+        return
+    if cur == branch and not dirty and here == tip and not busy:
+        keep = dict(info)
+        if keep.get("recent"):
+            keep.pop("skipped", None)      # "az önce güncellendi" bir uyarı değil
+        # fetch başarısızsa `skipped` kalır: ağaç doğru dalda ama origin'in SON BİLİNEN ucunda
+        yield root, (keep or {"updated": 0}) | {"sha": tip}
+        return
+    why = ("bu repoda koşan bir iş var" if busy else f"klon '{cur or '?'}' dalında" if cur != branch
+           else "klonda commit edilmemiş değişiklik var" if dirty else f"klon origin/{branch} ucunda değil")
+    out = {"updated": 0, "source": f"origin/{branch}", "sha": tip, "tree": "geçici",
+           "note": f"{why} — origin/{branch} ucunun geçici kopyası tarandı"}
+    if fetch_failed:
+        out["skipped"] = f"fetch başarısız — son bilinen origin/{branch} tarandı"   # kart "eski olabilir" der
+    tmp = None
+    wt = None
+    try:
+        _prune_scan_trees(git)
+        tmp = Path(tempfile.mkdtemp(prefix=f"{SCAN_TREE_PREFIX}{os.getpid()}-"))
+        wt = tmp / repo
+        r = git("-c", "core.symlinks=false", "worktree", "add", "-q", "--detach", str(wt), tip, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError(_redact((r.stderr or r.stdout).strip())[:300])
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"⚠️ tarama: {repo} için geçici ağaç açılamadı ({e}) — çalışma ağacı taranıyor")
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        yield root, {"skipped": f"{why}; geçici ağaç açılamadı — çalışma ağacı tarandı"}
+        return
+    log.info(f"🌿 tarama: {repo} — {why}; origin/{branch} ({tip[:8]}) geçici ağaçtan taranıyor")
+    try:
+        yield wt, out
+    finally:
+        try:
+            git("worktree", "remove", "--force", str(wt))
+            git("worktree", "prune")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _prune_scan_trees(git) -> None:
+    """Ölmüş bir süreçten (sunucu yeniden başlatılırken yarıda kesilen tarama) kalan geçici ağaçlar."""
+    import shutil
+    for line in git("worktree", "list", "--porcelain").stdout.splitlines():
+        m = re.search(rf"^worktree (.*/{re.escape(SCAN_TREE_PREFIX)}(\d+)-[^/]+)/[^/]+$", line)
+        if m and not _pid_alive(int(m.group(2))):
+            git("worktree", "remove", "--force", line[len("worktree "):])
+            shutil.rmtree(m.group(1), ignore_errors=True)
+    git("worktree", "prune")
+
+
+def scan_scoped(fn):
+    """Tarama / alım girişi: gövdede `enter_scan_tree` ile açılan geçici ağaç fonksiyon dönünce kapanır.
+    İç içe çağrıda (modern.scan → php_modern.scan) kapsamı dıştaki yönetir."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        if _SCAN_STACK.get() is not None:
+            return fn(*a, **kw)
+        with contextlib.ExitStack() as stack:
+            tok = _SCAN_STACK.set(stack)
+            try:
+                return fn(*a, **kw)
+            finally:
+                _SCAN_STACK.reset(tok)
+    return wrapper
+
+
+def enter_scan_tree(root: Path, *, force: bool = False, fetch: bool = True) -> tuple[Path, dict]:
+    """`scan_scoped` bir fonksiyonun içinden: taranacak ağaç + bilgi. Kapsam dışında çağrılırsa klon
+    olduğu gibi döner (geçici ağacı kapatacak kimse yok — sızıntı yerine eski davranış)."""
+    stack = _SCAN_STACK.get()
+    if stack is None:
+        log.warning("⚠️ tarama: enter_scan_tree kapsam dışında çağrıldı — çalışma ağacı kullanılıyor")
+        return Path(root), {}
+    return stack.enter_context(scan_tree(root, force=force, fetch=fetch))
+
+
 # ── Sekme akışı: repolar → tarama → iş açma ──────────────────────────────
 
 def gid_of(g) -> str:
@@ -932,6 +1130,7 @@ def _scan_lock(repo: str) -> threading.Lock:
         return _SCAN_LOCKS.setdefault(repo, threading.Lock())
 
 
+@scan_scoped
 def scan(client, repo: str, *, team: str = "", force: bool = False, deps=None, scan_fn=None, head_sha_fn=None,
          app_map_cache: dict | None = None) -> dict:
     """Yazma yok: hedef sürüm + (önbellekli) tarama + kurallar + dedup → kural özeti ve aday gruplar."""
@@ -939,8 +1138,10 @@ def scan(client, repo: str, *, team: str = "", force: bool = False, deps=None, s
     cfg = deps.cfg()
     root = _root(cfg, repo, deps)
     repo = root.name  # kanonik: WEBSERVICE ve webservice aynı parmak izini üretsin
+    live = cfg.get("freshen", True) and scan_fn is None
+    # Ağaç hedef sürümden ÖNCE seçilir: composer.json / Dockerfile da aynı (güncel) ağaçtan okunsun
+    root, fresh = enter_scan_tree(root, force=force) if live else (root, {})
     tv = _target(client, repo, root, cfg, app_map_cache, index=_safe_index(client, app_map_cache), force=force)
-    fresh = freshen_clone(root, force=force) if cfg.get("freshen", True) and scan_fn is None else {}
     with _scan_lock(repo):  # aynı repo için paralel 300 sn'lik php süreçleri açılmasın
         res = scan_cached(repo, root, cache_dir=Path(cfg["scan_cache"]), scan_fn=scan_fn, head_sha_fn=head_sha_fn,
                           exclude=cfg.get("php_exclude"), php_bin=cfg.get("php_bin", "php"),
@@ -949,7 +1150,8 @@ def scan(client, repo: str, *, team: str = "", force: bool = False, deps=None, s
     rules_by_key = {r.key: r for r in rules}
     groups, skipped, summary = build_groups(res, rules, tv["version"], repo=repo, board_index=deps.board(client),
                                             now=deps.now(), cfg=cfg, ext_ok=_ext_checker(root),
-                                            tool_rules=tool_rules(rules))
+                                            tool_rules=tool_rules(rules),
+                                            tool_done=tool_done_wis if scan_fn is None else None)
     out = {
         "rector": rector_on(),
         "repo": repo, "version": tv["version"], "version_source": tv.get("source"), "images": tv.get("images") or [],
@@ -1036,6 +1238,7 @@ def _open_and_report(client, picked: list, skipped: list[dict], *, repo: str, so
             "human_sp": sum(r["sp"] for r in human if r.get("id")), **(tail or {})}
 
 
+@scan_scoped
 def rector_scope_for(repo_root: Path, fingerprints: list[str], *, cfg: dict | None = None) -> dict | None:
     """Board'da zaten açık bir teknik borç Task'ı için Rector kapsamı: Task'ın parmak
     izlerinden (repo, kural) okunur, DOSYALAR ise taze taramadan alınır — parmak izi
@@ -1051,6 +1254,8 @@ def rector_scope_for(repo_root: Path, fingerprints: list[str], *, cfg: dict | No
     if repo.lower() != repo_root.name.lower() or rule not in tool_rules(rules.values()):
         return None
     cfg = cfg or load_cfg()
+    if cfg.get("freshen", True):   # dosya listesi güncel koddan: klon başka dalda olabilir
+        repo_root, _fresh = enter_scan_tree(repo_root)
     res = scan_cached(repo_root.name, repo_root, cache_dir=Path(cfg["scan_cache"]), exclude=cfg.get("php_exclude"),
                       php_bin=cfg.get("php_bin", "php"), ttl_h=int(cfg.get("scan_ttl_h", 24)))
     wanted = set(fingerprints)  # uzun yol parmak izinde kısaltılmış olabilir — taramadan yeniden üretilip karşılaştırılır
@@ -1061,6 +1266,7 @@ def rector_scope_for(repo_root: Path, fingerprints: list[str], *, cfg: dict | No
     return {"lang": "php", "repo": repo_root.name, "scope": {rule: files}}
 
 
+@scan_scoped
 def take(client, repo: str, group_ids: list[str], *, team: str = "", sprint: str = "", deps=None, scan_fn=None,
          head_sha_fn=None, app_map_cache: dict | None = None) -> dict:
     """Seçilen grupları 'Teknik borç — <sprint>' story'si altında Task olarak aç; mekanik olanları
@@ -1074,6 +1280,10 @@ def take(client, repo: str, group_ids: list[str], *, team: str = "", sprint: str
         cfg = deps.cfg()
         root = _root(cfg, repo, deps)
         repo = root.name
+        if cfg.get("freshen", True) and scan_fn is None:
+            # Alım güncelleme yapmaz (fetch=False): kullanıcının gördüğü taramayla AYNI uç doğrulanır —
+            # klon başka daldaysa çalışma ağacı değil, taramanın okuduğu origin ucu.
+            root, _fresh = enter_scan_tree(root, fetch=False)
         tv = _target(client, repo, root, cfg, app_map_cache, index=_safe_index(client, app_map_cache))
         if not tv["version"]:
             raise ValueError("Hedef PHP sürümü bilinmiyor — bu repo için öneri açılamaz")
@@ -1085,7 +1295,8 @@ def take(client, repo: str, group_ids: list[str], *, team: str = "", sprint: str
         rules_by_key = {r.key: r for r in rules}
         tools = tool_rules(rules)
         groups, _skipped, _summary = build_groups(res, rules, tv["version"], repo=repo, board_index=deps.board(client),
-                                                  now=deps.now(), cfg=cfg, ext_ok=_ext_checker(root), tool_rules=tools)
+                                                  now=deps.now(), cfg=cfg, ext_ok=_ext_checker(root), tool_rules=tools,
+                                                  tool_done=tool_done_wis if scan_fn is None else None)
         picked, skipped = _pick({gid_of(g): g for g in groups}, group_ids, cfg.get("max_take", 8))
         if not picked:
             return _nothing_picked({"repo": repo}, skipped, strict=True)
