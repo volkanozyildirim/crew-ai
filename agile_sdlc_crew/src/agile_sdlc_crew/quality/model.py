@@ -51,6 +51,7 @@ class Group:
     extra_tags: list[str] = field(default_factory=list)  # Task etiketlerinin sonuna (ör. "tempo-upgrade")
     body_html: str = ""             # hazır (kaçışlı) Task gövdesi — kaynağın kendi biçimi varsa (ör. image_vuln)
     priority: int | None = None     # Azure önceliği (1 = en yüksek); None = alan yazılmaz (ör. güvenlik uyarısı 1)
+    critical: str = ""              # merge koşulu: taban imaj yükseltilmeden merge edilirse üretim kırılır (render.merge_gate_*)
 
     @property
     def last_seen(self) -> float:

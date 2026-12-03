@@ -29,6 +29,15 @@ MODERN_LANG_LABEL = {"php_modern": "PHP", "go_modern": "Go", "py_modern": "Pytho
 # Task'ları tempo-quality'yi de taşır: yalın akış / ucuz modeller / dar test
 # kuralı (flow._is_quality_wi) bu işlere de uygulanır.
 TECHDEBT_TAG = "tempo-techdebt"
+# Merge koşulu (kullanıcı, 2026-12-03: "base imaj yükseltilmeden işler merge edilirse sorun olacağını
+# belirtmeliyiz kritik uyarı olarak"). Düzeltmesi yalnız YENİ sürümde çalışan bir yükseltme işi, üretim hâlâ
+# eski imajdayken main'e alınırsa üretim kırılır. Uyarı işin her durağında aynı metinle durur: iş kaydı
+# (açıklama + kabul kriteri + etiket), kart, o işten açılan PR'ın açıklaması ve PR inceleme özeti.
+MERGE_AFTER_TAG = "tempo-imaj-sonrasi"
+MERGE_GATE_HEAD = "⛔ KRİTİK UYARI — TABAN İMAJ YÜKSELTİLMEDEN MERGE EDİLMEZ"
+MERGE_GATE_GENERIC = ("Bu işin düzeltmesi yalnız yeni dil sürümünde çalışır; üretim hâlâ eski taban imajla "
+                      "çalışırken main'e alınırsa üretimde çalışma / sözdizimi hatası verir. Önce üretim imajı "
+                      "yükseltilir (sürüm adımı), sonra bu iş merge edilir.")
 TECHDEBT_PUBLIC_TAG = "tech-debt"
 LANES = ("quality", "techdebt")
 
@@ -39,6 +48,39 @@ def src_tag(source: str) -> str:
 
 def _label(source: str) -> str:
     return SOURCE_LABEL.get(source, source)
+
+
+def merge_gate_text(lang: str, need: str, current: str) -> str:
+    """Kritik uyarının gövdesi: hangi sürüm gerekli, üretim şu an hangisinde, sıra ne."""
+    return (f"Bu işin düzeltmesi yalnız {lang} {need} ve sonrasında çalışır; üretim şu an {lang} {current} taban "
+            f"imajıyla çalışıyor. Taban imaj ve servis imajı {lang} {need} (ya da üstü) sürümüne yükseltilmeden "
+            "main'e alınırsa üretimde çalışma / sözdizimi hatası verir. Sıra: önce üretim imajı (sürüm adımı: "
+            "test hattı → üretim), SONRA bu iş. PR hazırlanabilir ve incelenebilir, ama imaj canlıya çıkmadan "
+            "merge edilmez.")
+
+
+def merge_gate_html(text: str) -> str:
+    return f"<p><b>{html.escape(MERGE_GATE_HEAD)}.</b> {_e(text, 900)}</p>" if text else ""
+
+
+def merge_gate_md(text: str) -> str:
+    return f"> **{MERGE_GATE_HEAD}**\n> {mask_secrets(text)}" if text else ""
+
+
+_GATE_P = re.compile(re.escape(MERGE_GATE_HEAD) + r"\.?\s*(?:</b>|</strong>)?\s*(.*?)</p>", re.S)
+
+
+def merge_gate_from_wi(fields: dict | None) -> str:
+    """İş kalemi merge koşulu taşıyorsa (etiket) uyarı metni; yoksa "". Metin açıklamadaki kritik uyarı
+    paragrafından okunur (sürümler orada yazılıdır), okunamazsa genel metin — etiket varken uyarı ASLA
+    boş dönmez: açıklamayı biri düzenlemiş olsa da PR'da uyarı çıkar."""
+    f = fields or {}
+    tags = {t.strip().lower() for t in str(f.get("System.Tags") or "").split(";")}
+    if MERGE_AFTER_TAG not in tags:
+        return ""
+    m = _GATE_P.search(html.unescape(str(f.get("System.Description") or "")))
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
+    return text[:900] or MERGE_GATE_GENERIC
 
 
 def task_tags(g: Group, lane: str = "quality") -> str:
@@ -433,9 +475,11 @@ def acceptance_criteria(g: Group) -> str:
     if g.source == "newrelic":
         return "Bu action'da bu hata sınıfı/mesajı bir daha üretilmez; mevcut davranış korunur."
     if g.source in MODERN_SOURCES:
+        gate = " Üretim imajı gereken sürüme yükseltilmeden main'e ALINMAZ (merge koşulu)." if g.critical else ""
         if g.needs_human:
-            return "Kapsam insan tarafından belirlenir; belirlenen sınıflarda eski yapı kalmaz, testler geçer, dış davranış değişmez."
-        return "Listelenen yerlerde eski yapı kalmaz; testler geçer; dış davranış değişmez."
+            return ("Kapsam insan tarafından belirlenir; belirlenen sınıflarda eski yapı kalmaz, testler geçer, "
+                    "dış davranış değişmez." + gate)
+        return "Listelenen yerlerde eski yapı kalmaz; testler geçer; dış davranış değişmez." + gate
     if g.findings and g.findings[0].rule.startswith("secrets:"):
         return ("Secret döndürülür (rotate) ve koddan kaldırılır; yeni değer gizli yönetiminden okunur.")
     if is_credential_rule(g):
@@ -455,6 +499,8 @@ def repo_from_description(desc: str) -> str:
 
 def task_description(g: Group, *, sonar_url: str = "", nr_days: int = 7, php_target: str = "") -> str:
     parts = [f"<p><b>Repo:</b> <code>{html.escape(g.repo)}</code></p>"]
+    if g.critical:   # en üstte (Repo satırı ilk kalır: repo_from_description onu okur) — işi açan ilk bunu görsün
+        parts.append(merge_gate_html(g.critical))
     det = group_detail(g, nr_days=nr_days)
     if det:
         freq = (f"{det['count']:,} hata, günde ~{det['per_day']:,} (son {det['days']} gün)"

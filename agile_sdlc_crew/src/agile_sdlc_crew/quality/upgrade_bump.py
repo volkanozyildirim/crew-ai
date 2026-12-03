@@ -532,11 +532,19 @@ def _bodies(p: dict, test_note: str) -> tuple[str, str]:
         body = f"Merge edildiğinde `{repo}` PR'ları `{to}` ile test edilir; üretim hâlâ `{cur}`."
     elif step == "prod":
         olds = sorted({str(s.get("old")) for s in p["sites"]})
-        body = (f"`{repo}` üretim imajı {cur} → {to}: hedefin altındaki bütün servislerin `FROM` satırı.\n\n"
+        body = (f"> **⛔ KRİTİK UYARI — HAZIRLIK BİTMEDEN MERGE EDİLMEZ**\n"
+                f"> Bu PR üretimi `{to}` imajına geçirir. `{repo}` kodunda `{to}` sürümünde kırılan bir yer kalmışsa "
+                f"(açık engelleyen yükseltme işi) ya da test hattı `{to}` ile yeşil değilse, merge sonrası ilk "
+                "dağıtımda üretim kırılır. Hedef taban imaj bölgenin kayıt deposunda yayınlanmış olmalıdır.\n\n"
+                f"`{repo}` üretim imajı {cur} → {to}: hedefin altındaki bütün servislerin `FROM` satırı.\n\n"
                 "Merge sırası: test hattı → üretim → kod reposu. Merge ve deploy DevOps'undur.\n\n"
                 f"Geri alma: FROM satırını eski imaja çevirin ({', '.join(olds)}).")
     else:
-        body = f"Üretim `{to}` sürümünde; kod reposundaki sürüm kısıtı `{to}` sürümüne sıkılaştırılır."
+        body = (f"> **⛔ KRİTİK UYARI — TABAN İMAJ YÜKSELTİLMEDEN MERGE EDİLMEZ**\n"
+                f"> Bu PR kod reposunun sürüm kısıtını `{to}` sürümüne sıkılaştırır. Üretimde (ve bütün bölgelerde) "
+                f"`{to}` imajı çalışmıyorken merge edilirse eski imajda bağımlılık kurulumu / derleme bu kısıtı "
+                "karşılamaz ve dağıtım kırılır. Önce üretim imajı PR'ı merge ve deploy edilir, sonra bu PR.\n\n"
+                f"Üretim `{to}` sürümünde; kod reposundaki sürüm kısıtı `{to}` sürümüne sıkılaştırılır.")
     if test_note:
         body = test_note + "\n\n" + body
     body += f"\n\nTempo — sürüm yükseltme adımı. İzleme işi: #{p['track_id']}."
@@ -552,7 +560,14 @@ def _devops_body(p: dict, res: dict, test_note: str, *, bump_on: bool) -> str:
     olds = sorted({str(s.get("old")) for s in p["sites"] if s.get("where") == "devops"})
     why = ("" if bump_on else
            "<p><i>Otomatik sürüm PR'ları kapalı (CREW_TECHDEBT_UPGRADE_BUMP) — değişiklik aşağıda diff olarak.</i></p>")
+    gate = {"prod": f"Hazırlık bitmeden merge edilmez: {repo} kodunda {to} sürümünde kırılan yer kalmışsa ya da test "
+                    f"hattı {to} ile yeşil değilse, merge sonrası ilk dağıtımda üretim kırılır. Hedef taban imaj "
+                    "bölgenin kayıt deposunda yayınlanmış olmalıdır.",
+            "code": f"Taban imaj yükseltilmeden merge edilmez: üretimde (bütün bölgelerde) {to} imajı çalışmıyorken "
+                    "merge edilirse eski imajda bağımlılık kurulumu / derleme sürüm kısıtını karşılamaz ve dağıtım "
+                    "kırılır. Önce üretim imajı merge ve deploy edilir."}.get(p["step"], "")
     return ((f"<p><b>{_esc(test_note)}</b></p>" if test_note else "")
+            + (f"<p><b>⛔ KRİTİK UYARI.</b> {_esc(gate)}</p>" if gate else "")
             + f"<p><b>Repo:</b> {_esc(repo)} · <b>Sürüm:</b> {_esc(cur)} → {_esc(to)} · "
               f"<b>İzleme işi:</b> #{_esc(p['track_id'])} · <b>Adım:</b> {_esc(p['step'])}</p>" + why
             + (f"<p><b>PR'lar (taslak)</b></p><ul>{prs}</ul>" if prs else "")

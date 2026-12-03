@@ -2195,7 +2195,8 @@ function renderModern(){
       <span style="flex:1"><details><summary style="cursor:pointer">${where} <span style="color:var(--text-dim)">· ${t.count} yer · ${t.sp} SP</span>${t.recurring_of?` <span class="chip dim">tekrar · #${t.recurring_of}</span>`:''}</summary>
         <div style="font-size:12px;margin-top:2px"><b>Bulunan yerler (${t.count}):</b></div>
         <ul style="margin:2px 0 4px 18px">${loc}${t.count>(t.locations||[]).length?`<li>+${t.count-(t.locations||[]).length} yer daha</li>`:''}</ul>
-        ${human&&t.human_reason?`<div style="font-size:11px;color:var(--text-dim)">${esc(t.human_reason)}</div>`:''}</details></span></label></li>`;
+        ${human&&t.human_reason?`<div style="font-size:11px;color:var(--text-dim)">${esc(t.human_reason)}</div>`:''}
+        ${t.critical?`<div style="font-size:12px;color:var(--danger);margin-top:4px"><b>Kritik uyarı — taban imaj yükseltilmeden merge edilmez.</b> ${esc(t.critical)}</div>`:''}</details></span></label></li>`;
   };
   const ruleRow=(items,human)=>{
     const t=items[0];
@@ -2211,7 +2212,7 @@ function renderModern(){
         <div style="font-size:12px;color:var(--text);margin-top:6px"><b>İşler (${items.length}):</b> <span style="color:var(--text-dim)">her biri ayrı Task; tek tek de seçilebilir</span><ul style="margin:2px 0 4px 0;padding:0">${items.map(x=>unitRow(x,human)).join('')}</ul></div>
       </details></td>
       <td>${files} dosya · ${items.length} iş</td><td class="num">${total}</td><td class="num">${sp}</td>
-      <td>${_tdmKindChip(t.kind)} ${statusChip(t,human)}${items.some(x=>x.blocking)?' <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="Bu bulgu çözülmeden sürüm adımı açılmaz">engelleyen</span>':''}${t.breaks?` <span class="chip dim">${esc(({error:'Kırılır',behavior:'Davranış değişir',deprecation:'Kullanımdan kalkar'})[t.breaks]||String(t.breaks))}</span>`:''}</td></tr>`;
+      <td>${_tdmKindChip(t.kind)} ${statusChip(t,human)}${items.some(x=>x.critical)?` <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="${esc((items.find(x=>x.critical)||{}).critical||'')}">imaj yükseltilmeden merge edilmez</span>`:''}${items.some(x=>x.blocking)?' <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="Bu bulgu çözülmeden sürüm adımı açılmaz">engelleyen</span>':''}${t.breaks?` <span class="chip dim">${esc(({error:'Kırılır',behavior:'Davranış değişir',deprecation:'Kullanımdan kalkar'})[t.breaks]||String(t.breaks))}</span>`:''}</td></tr>`;
   };
   const tbl=(list,human)=>{
     const by=new Map();

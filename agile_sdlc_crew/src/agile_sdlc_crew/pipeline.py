@@ -216,6 +216,17 @@ def delete_file(
 def create_pull_request(repo_name: str, branch: str, work_item_id: str, title: str, description: str,
                         draft: bool = False) -> dict:
     client = AzureDevOpsClient()
+    # Merge koşulu: iş kalemi "taban imaj yükseltilmeden merge edilmez" etiketi taşıyorsa uyarı PR
+    # açıklamasının EN BAŞINA yazılır (4000 sınırında kesilen son kısımdır, baş değil). Merge kararı
+    # PR'da verilir; uyarının yalnız iş kaydında durması yetmez. İş kalemi okunamazsa PR yine açılır.
+    try:
+        if work_item_id:
+            from agile_sdlc_crew.quality import render as _render
+            gate = _render.merge_gate_from_wi(client.get_work_item(int(work_item_id)).get("fields") or {})
+            if gate:
+                description = _render.merge_gate_md(gate) + "\n\n" + (description or "")
+    except Exception as e:  # noqa: BLE001
+        log.info(f"  merge koşulu okunamadı (WI #{work_item_id}): {e}")
     try:
         result = client.create_pull_request(
             repo_name, branch, "main", title, description,

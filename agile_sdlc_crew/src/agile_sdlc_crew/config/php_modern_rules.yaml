@@ -7,7 +7,7 @@
 # unit: file (dosya başına birim, paketlenir) | module (kaynak kökünden 2 dizin, paketlenmez)
 # upgrade_catalog: true → sürüm yükseltme dalının eklediği kural; modernleştirme taramasında yalnız
 #   CREW_TECHDEBT_UPGRADE açıkken görünür (yükseltme hattı her zaman görür).
-version: 4
+version: 5
 rules:
   # ── deprecation: hedef sürümde uyarı / hata üretir ──
   - key: implicit_nullable
@@ -125,6 +125,7 @@ rules:
     breaks: deprecation
     unit: file
     auto: true
+    fix_min: "8.1"  # düzeltme `self::m(...)` sözdizimidir (first-class callable, 8.1) — 8.0 / 7.4 üretiminde sözdizimi hatası
     sp_unit: 1
     title: "\"self::m\" / \"parent::m\" string callable'ları"
     summary: "Yalnız call_user_func ile çalışan, is_callable'ın tutarsız davrandığı bu string callable'lar 8.2'de deprecated, 9'da kaldırılacak."
@@ -420,6 +421,7 @@ rules:
     breaks: deprecation
     unit: file
     auto: false
+    fix_min: "8.1"  # çağrıyı silmek ancak tutamaçlar nesne olduğunda güvenli: curl / gd / xml 8.0, finfo 8.1 — 7.4'te silinirse kaynak açık kalır
     sp_unit: 1
     title: "8.5'te kullanımdan kalkanlar (curl_close, imagedestroy, finfo_close, case ; …)"
     summary: "PHP 8.5'te deprecated: `curl_close`, `curl_share_close`, `finfo_close`, `imagedestroy`, `mysqli_execute`, `socket_set_timeout`, `xml_parser_free`, `ldap_connect_wallet`, `MHASH_*` sabitleri ve `case 1;` (iki nokta yerine noktalı virgül). Nesneler zaten otomatik serbest kalıyor; bu çağrıların etkisi yok."

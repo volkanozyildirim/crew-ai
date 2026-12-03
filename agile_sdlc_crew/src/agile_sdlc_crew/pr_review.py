@@ -981,6 +981,13 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
         except Exception as e:  # noqa: BLE001
             log.info(f"  WI okunamadı: {e}")
     requirements = wi_requirements_text(wi_fields) if wi_fields else f"# Iş Kalemi\n{pr.get('title', '')}"
+    try:
+        from agile_sdlc_crew.quality.render import merge_gate_from_wi
+        gate = merge_gate_from_wi(wi_fields)
+    except Exception:  # noqa: BLE001
+        gate = ""
+    if gate:
+        log.info("  ⛔ İş kalemi merge koşulu taşıyor: taban imaj yükseltilmeden merge edilmez")
     from agile_sdlc_crew import context_budget as _cb
     from agile_sdlc_crew import pipeline_config as _pc
     human = not changes
@@ -1138,12 +1145,12 @@ def run_pr_review(*, work_item_id: str = "", pr_id: int | None = None, repo_name
             verdict=verdict, issues=issues, others=others, assessments=assessments, pr_id=pid,
             work_item_id=work_item_id or "?", files=len(files), head=head, build=build_info,
             incremental=inc, checks=checks, review_text=text if note else "",
-            minors=bool(_pc.get("CREW_PR_REVIEW_NOTE_MINORS")))
+            minors=bool(_pc.get("CREW_PR_REVIEW_NOTE_MINORS")), gate=gate)
         posted = sync_review(client, rname, pid, work_item_id, summary=summary, issues=issues,
                              file_bodies=file_bodies, reviewed=set(_key(f) for f in files),
                              changed_since=changed_since, state=state, head=head, others=others,
                              assessments=assessments, approve_note=note,
-                             summary_deleted=summary_deleted) if post else \
+                             summary_deleted=summary_deleted, gate=bool(gate)) if post else \
             {"pr_summary": False, "inline": 0, "wi": False, "suggestions": 0}
     else:
         summary = review_summary_markdown(verdict=verdict, issues=issues, pr_id=pid, pr_url=pr_url,
@@ -1536,7 +1543,7 @@ def _issue_row(i: dict) -> str:
 def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[dict], assessments: list[dict],
                              pr_id, work_item_id: str, files: int, head: str, build: dict | None = None,
                              incremental: tuple | None = None, checks: list[str] | None = None,
-                             review_text: str = "", minors: bool = False) -> str:
+                             review_text: str = "", minors: bool = False, gate: str = "") -> str:
     """Tek özet thread'inin metni (her koşuda yerinde güncellenir).
 
     `checks` verilirse (onay notu) ve bloklayan bulgu / soru yoksa yapılan kontroller ile inceleyicinin
@@ -1550,6 +1557,11 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
              else f"{files} dosya")
     lines = [f"## 🔍 Tempo İnceleme — PR #{pr_id}",
              f"**Durum:** {state} · **İncelenen:** {scope} · **WI:** #{work_item_id}"]
+    if gate:
+        # Merge koşulu (iş kalemi etiketi): kod incelemesi temiz çıksa da bu PR taban imaj yükseltilmeden
+        # merge edilemez — merge kararının verildiği yerde, özetin en üstünde durur.
+        from agile_sdlc_crew.quality.render import merge_gate_md
+        lines += ["", merge_gate_md(gate)]
     if build and (build.get("effective") or build.get("result")) not in (None, "succeeded"):
         lines.append(f"**Build:** `{build.get('definition')}` {build.get('effective') or build.get('status')}"
                      + (" (eski commit)" if build.get("stale") else ""))
@@ -1614,7 +1626,7 @@ def tracked_summary_markdown(*, verdict: str, issues: list[dict], others: list[d
         for n, i in enumerate(notes, 1):
             lines += ["", f"**N{n}. {_loc(i)}**"]
             lines += finding_lines(i, problem_label="Not", fix_label="Öneri")
-    if checks and not blocking and not questions:
+    if checks and not blocking and not questions and not gate:
         lines += ["", "_Bu not bilgi amaçlıdır; yanıt ya da işlem gerektirmez._"]
     lines += ["", "---", f"*Tempo — PR İnceleme (danışma) · son incelenen commit: {head7} · {SUMMARY_MARK}*"]
     return "\n".join(lines)
@@ -1746,7 +1758,7 @@ def _mask(text: str) -> str:
 def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, issues: list[dict],
                 file_bodies: dict, reviewed: set[str], changed_since: set[str] | None, state: dict, head: str,
                 others: list[dict], assessments: list[dict], wi: bool = True,
-                approve_note: bool = False, summary_deleted: bool = False) -> dict:
+                approve_note: bool = False, summary_deleted: bool = False, gate: bool = False) -> dict:
     """PR'ı bu incelemeyle EŞİTLE (yeniden yazma değil):
     · yeni bloklayan bulgu → satır yorumu (parmak izli); aynı bulgu zaten açıksa dokunulmaz
     · öteki aracın zaten yazdığı ve doğrulanan bulgu tekrar yazılmaz
@@ -1848,8 +1860,10 @@ def sync_review(client, rname: str, pid, work_item_id: str, *, summary: str, iss
     # "alınacak bir aksiyon yoksa yorum resolve edilecek olarak gözükmesin". İş #298 (core #47364): onay +
     # tek "kısmen doğru" görüşü açık yazıldı, elle kapatıldı; iş #299 (channel #47352): tek bulgu öteki
     # aracın açık thread'indeydi, özet yine açık yazıldı, silindi.
-    worth = _worth_posting(issues, assessments, others)
-    action = bool(own_open) or any(i.get("severity") == "question" for i in issues)
+    # `gate`: iş kalemi "taban imaj yükseltilmeden merge edilmez" koşulu taşıyor. Bulgu olmasa da özet yazılır
+    # ve AÇIK kalır — merge edecek kişinin göreceği, kapatmadan önce koşulu doğrulayacağı yer burası.
+    worth = _worth_posting(issues, assessments, others) or gate
+    action = bool(own_open) or any(i.get("severity") == "question" for i in issues) or gate
     posted["action"] = action
     summ = state.get("summary")
     try:
