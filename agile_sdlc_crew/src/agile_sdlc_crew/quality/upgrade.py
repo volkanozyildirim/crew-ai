@@ -1578,6 +1578,12 @@ def _mark_groups(groups: list, rules_by_key: dict, current: str, to: str) -> Non
         elif r is not None and r.fix_min > cur:
             # düzeltilmiş hâl bugünkü üretimde çalışmaz → önceden düzeltilemez
             reason = f"Düzeltme yalnız {_fmt(r.fix_min)} ve sonrasında çalışır — sürüm adımıyla birlikte ele alınmalı"
+            # "Neden insan" satırı yetmez: bu iş imajdan ÖNCE merge edilirse üretim kırılır → kritik uyarı
+            # (iş kaydı, kart, PR açıklaması ve inceleme özeti aynı metni taşır — render.merge_gate_*)
+            from agile_sdlc_crew.quality import render
+            g.critical = render.merge_gate_text(render.MODERN_LANG_LABEL.get(g.source, "PHP"), _fmt(r.fix_min), current)
+            if render.MERGE_AFTER_TAG not in g.extra_tags:
+                g.extra_tags.append(render.MERGE_AFTER_TAG)
         if reason:
             g.needs_human = True
             g.human_reason = f"{g.human_reason} · {reason}" if g.infra and g.human_reason else reason
@@ -1625,6 +1631,7 @@ def _rows(groups: list, rules_by_key: dict, tools: set, current: str) -> dict[st
         row = pm._row(g, rules_by_key)
         row.update({"breaks": r.breaks if r else "", "blocking": bool(r is not None and blocking(r, auto=auto)),
                     "pre_fixable": bool(r is not None and r.fix_min <= cur),
+                    "critical": g.critical,
                     "tool": bool(auto and rule in tools)})
         out["auto" if auto else ("infra" if g.infra else "human")].append(row)
     return out

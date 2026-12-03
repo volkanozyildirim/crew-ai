@@ -13138,8 +13138,10 @@ def test_upgrade_scan_take():
     upgrade._mark_groups([g], {"x84": r}, "8.2", "8.4")
     check("fix_min > şimdiki → needs_human + neden", g.needs_human and g.human_reason
           == "Düzeltme yalnız 8.4 ve sonrasında çalışır — sürüm adımıyla birlikte ele alınmalı", g.human_reason)
-    check("Group.extra_tags render'da sona eklenir", g.extra_tags == ["tempo-upgrade"]
-          and render.task_tags(g, lane="techdebt").endswith("needs-human; tempo-upgrade")
+    # fix_min > şimdiki grup artık merge koşulu etiketini de taşır (kritik uyarı, 2026-12-03)
+    check("Group.extra_tags render'da sona eklenir", g.extra_tags == ["tempo-imaj-sonrasi", "tempo-upgrade"]
+          and render.task_tags(g, lane="techdebt").endswith("needs-human; tempo-imaj-sonrasi; tempo-upgrade")
+          and "8.4 ve sonrasında" in g.critical
           and Group(source="s", repo="r", title="t", fingerprints=[], findings=[]).extra_tags == [])
     long = Group(source="php_modern", repo="core", title="x" * 200, fingerprints=["php_modern:core:x84:a.php"], findings=g.findings)
     upgrade._mark_groups([long], {"x84": r}, "8.2", "8.4")
@@ -16337,6 +16339,128 @@ def test_upsec_cache_and_auto():
         ut._track_rows, ut._team_for_area = saved["rows"], saved["team"]
 
 
+def test_upgrade_merge_gate():
+    """Kullanıcı, 2026-12-03: "base imaj yükseltilmeden işler merge edilirse sorun olacağını belirtmeliyiz
+    kritik uyarı olarak". Düzeltmesi yalnız yeni sürümde çalışan iş, üretim eski imajdayken merge edilirse
+    üretim kırılır; uyarı iş kaydında, kartta, o işten açılan PR'da ve inceleme özetinde durmalı."""
+    print("\n[MG] yükseltme: taban imaj yükseltilmeden merge edilmez — kritik uyarı")
+    from agile_sdlc_crew.quality import php_modern as pm, render, upgrade
+    from agile_sdlc_crew.quality.model import Finding, Group
+    from agile_sdlc_crew import pr_review as prv
+    rules = {r.key: r for r in pm.load_rules()}
+    check("katalog: düzeltmesi yeni sözdizimi isteyen kurallar taban sürüm taşır (self::m(...) → 8.1; curl_close silme → 8.1)",
+          rules["partial_callable"].fix_min == (8, 1) and rules["deprecated_85"].fix_min == (8, 1)
+          and rules["implicit_nullable"].fix_min == (7, 0) and rules["noncanonical_casts_85"].fix_min == (7, 0))
+
+    def grp(rule):
+        return Group(source="php_modern", repo="core", title=rules[rule].title, fingerprints=[f"php_modern:core:{rule}:app/A.php"],
+                     findings=[Finding(source="php_modern", repo="core", rule=rule, file="app/A.php", lines=[3])])
+    late, safe = grp("partial_callable"), grp("implicit_nullable")
+    upgrade._mark_groups([late, safe], rules, "8.0", "8.4")
+    check("düzeltmesi yalnız yeni sürümde çalışan grup: insan işi + kritik uyarı + etiket; sürümler metinde",
+          late.needs_human and "PHP 8.1 ve sonrasında" in late.critical and "PHP 8.0 taban" in late.critical
+          and "merge edilmez" in late.critical and render.MERGE_AFTER_TAG in late.extra_tags, late.critical)
+    check("şimdiki sürümde de çalışan düzeltme uyarı TAŞIMAZ (hazırlık işi imajdan ÖNCE merge edilmeli)",
+          not safe.critical and not safe.needs_human and render.MERGE_AFTER_TAG not in safe.extra_tags)
+    core = grp("partial_callable")
+    upgrade._mark_groups([core], rules, "8.2", "8.5")
+    check("üretim zaten gereken sürümdeyse (8.2 ≥ 8.1) uyarı yok", not core.critical and not core.needs_human)
+
+    desc = render.task_description(late)
+    check("iş kaydı: uyarı açıklamanın EN ÜSTÜNDE (Repo satırından hemen sonra), kabul kriterinde ve etikette",
+          desc.index(render.MERGE_GATE_HEAD) < desc.index("Neden insan") and desc.startswith("<p><b>Repo:</b> <code>core</code></p><p><b>⛔")
+          and render.repo_from_description(desc) == "core" and "ALINMAZ" in render.acceptance_criteria(late)
+          and render.MERGE_AFTER_TAG in render.task_tags(late, lane="techdebt")
+          and render.MERGE_GATE_HEAD not in render.task_description(safe) and "ALINMAZ" not in render.acceptance_criteria(safe))
+    row = upgrade._rows([late, safe], rules, set(), "8.0")
+    check("kart satırı: insan grubunda `critical` metni dolu, otomatik grupta boş",
+          row["human"][0]["critical"] == late.critical and row["auto"][0]["critical"] == "")
+    ui = (Path(prv.__file__).parent / "web" / "index.html").read_text(encoding="utf-8")
+    check("kart: uyarı satırda rozet ve ayrıntıda metin olarak çizilir",
+          "imaj yükseltilmeden merge edilmez</span>" in ui and "${esc(t.critical)}" in ui)
+
+    # Azure açıklamayı HTML olarak geri verir; etiket varken uyarı asla boş dönmez
+    fields = {"System.Tags": f"tech-debt; {render.MERGE_AFTER_TAG}; needs-human", "System.Description": desc}
+    got = render.merge_gate_from_wi(fields)
+    check("iş kaleminden okuma: etiket + açıklamadaki paragraf → aynı metin; etiket yoksa boş",
+          got == late.critical and render.merge_gate_from_wi({"System.Tags": "tech-debt", "System.Description": desc}) == ""
+          and render.merge_gate_from_wi(None) == "", got)
+    check("açıklama düzenlenip paragraf silinmişse bile etiket uyarıyı korur (genel metin)",
+          render.merge_gate_from_wi({"System.Tags": render.MERGE_AFTER_TAG.upper(), "System.Description": "<p>x</p>"})
+          == render.MERGE_GATE_GENERIC)
+
+    # İşten açılan PR: açıklamanın en başında
+    import agile_sdlc_crew.pipeline as pl
+
+    class FakePR:
+        def __init__(self, wi_fields, boom=False):
+            self.fields, self.boom, self.sent, self.org_url = wi_fields, boom, None, "https://x"
+
+        def get_work_item(self, wid):
+            if self.boom:
+                raise RuntimeError("503")
+            return {"fields": self.fields}
+
+        def create_pull_request(self, repo, branch, target, title, description, wis, draft=False):
+            self.sent = description
+            return {"pullRequestId": 7, "repository": {"name": repo, "project": {"name": "P"}}, "isDraft": draft}
+    orig = pl.AzureDevOpsClient
+    try:
+        outs = []
+        for fk in (FakePR(fields), FakePR({"System.Tags": "tech-debt"}), FakePR(fields, boom=True)):
+            pl.AzureDevOpsClient = lambda fk=fk: fk
+            res = pl.create_pull_request("core", "feature/1", "101", "t", "Araçla uygulanan modernleştirme.")
+            outs.append((res.get("success"), fk.sent))
+    finally:
+        pl.AzureDevOpsClient = orig
+    check("PR: etiketli işten açılan PR'ın açıklaması kritik uyarıyla BAŞLAR; asıl açıklama korunur",
+          outs[0][0] and outs[0][1].startswith(f"> **{render.MERGE_GATE_HEAD}**\n> ") and "PHP 8.1" in outs[0][1]
+          and outs[0][1].endswith("Araçla uygulanan modernleştirme."), str(outs[0])[:300])
+    check("PR: etiketsiz işte açıklama aynen; iş kalemi okunamazsa PR yine açılır",
+          outs[1] == (True, "Araçla uygulanan modernleştirme.") and outs[2] == (True, "Araçla uygulanan modernleştirme."))
+
+    # PR inceleme özeti: bulgu olmasa da yazılır ve AÇIK kalır
+    summ = prv.tracked_summary_markdown(verdict="APPROVE", issues=[], others=[], assessments=[], pr_id=7, work_item_id="101",
+                                        files=1, head="abc1234", checks=["**Kapsam:** 1 dosya"], review_text="", gate=got)
+    check("inceleme özeti: kritik uyarı durum satırının hemen altında; 'işlem gerektirmez' notu yazılmaz",
+          summ.index(render.MERGE_GATE_HEAD) < summ.index("### Yapılan kontroller") and "işlem gerektirmez" not in summ
+          and render.MERGE_GATE_HEAD not in prv.tracked_summary_markdown(
+              verdict="APPROVE", issues=[], others=[], assessments=[], pr_id=7, work_item_id="101", files=1, head="abc"))
+
+    class Az:
+        def __init__(self):
+            self.calls = []
+
+        def add_pr_comment(self, repo, pid, content, file_path=None, line_number=None, end_line=None):
+            self.calls.append(("add", file_path))
+            return {"id": 9}
+
+        def set_pr_thread_status(self, repo, pid, tid, status):
+            self.calls.append(("status", tid, status))
+    a1, a2 = Az(), Az()
+    kw = dict(summary=summ, issues=[], file_bodies={}, reviewed=set(), changed_since=None,
+              state={"findings": {}, "summary": None}, head="h", others=[], assessments=[])
+    r1 = prv.sync_review(a1, "core", 7, "", gate=True, **kw)
+    r2 = prv.sync_review(a2, "core", 7, "", approve_note=True, **kw)
+    check("inceleme: merge koşulu varken bulgusuz özet de yazılır ve AÇIK kalır (kapatılmaz); koşul yokken kapalı",
+          a1.calls == [("add", None)] and r1["action"] and r1["pr_summary"]
+          and a2.calls == [("add", None), ("status", 9, "fixed")] and not r2["action"], str((a1.calls, a2.calls)))
+
+    # Sürüm adımı PR'ları
+    from agile_sdlc_crew.quality import upgrade_bump as bump
+    p = {"repo": "core", "from": "8.2", "to": "8.5", "track_id": 1, "sites": [{"old": "php-8-2:1.0", "where": "devops"}]}
+    _t, code = bump._bodies({**p, "step": "code"}, "")
+    _t, prod = bump._bodies({**p, "step": "prod"}, "Test kanıtı zayıf")
+    _t, ci = bump._bodies({**p, "step": "ci"}, "")
+    check("kod reposu sürüm kısıtı PR'ı: taban imaj yükseltilmeden merge edilmez uyarısıyla başlar",
+          code.startswith("> **⛔ KRİTİK UYARI — TABAN İMAJ YÜKSELTİLMEDEN MERGE EDİLMEZ**") and "dağıtım kırılır" in code)
+    check("üretim imajı PR'ı: hazırlık bitmeden merge edilmez uyarısı; test notu yine ilk satır; test hattı PR'ında uyarı yok",
+          prod.startswith("Test kanıtı zayıf") and "⛔ KRİTİK UYARI — HAZIRLIK BİTMEDEN MERGE EDİLMEZ" in prod
+          and "⛔" not in ci)
+    dv = bump._devops_body({**p, "step": "code"}, {"prs": [], "fallback": []}, "", bump_on=True)
+    check("DevOps isteği: aynı kritik uyarı", "⛔ KRİTİK UYARI" in dv and "Taban imaj yükseltilmeden merge edilmez" in dv)
+
+
 def test_scan_tree_and_tool_left():
     """core, 2026-11-03: işler açılırken paylaşımlı klon 4,5 ay eski bir dalda duruyordu ve tarama çalışma
     ağacını okudu → 5 dosya hiç işe girmedi. Ayrıca aracın bilerek bıraktığı 32 constructor promotion yeri
@@ -16577,7 +16701,7 @@ def main():
               test_tool_fix_quiet_comments, test_tool_fix_build_gate, test_stale_team_status,
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
-              test_upsec_cache_and_auto, test_scan_tree_and_tool_left):
+              test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate):
         try:
             t()
         except Exception as e:
