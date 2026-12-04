@@ -16461,6 +16461,42 @@ def test_upgrade_merge_gate():
     check("DevOps isteği: aynı kritik uyarı", "⛔ KRİTİK UYARI" in dv and "Taban imaj yükseltilmeden merge edilmez" in dv)
 
 
+def test_tool_fix_production_lint():
+    """Araç düzeltmesi değişen dosyaları ÜRETİM sürümünün kendi aracıyla da denetler. Yerel `php -l`
+    makinenin varsayılan PHP'siyle (8.6) çalışıyordu: 8.3'e özgü bir yapı orada 'hata yok', php@8.2'de
+    parse hatası — üretim 8.2'deyken PR'a girebilirdi."""
+    print("\n[PL] araç düzeltmesi: üretim sürümüyle sözdizimi denetimi")
+    from agile_sdlc_crew.quality import modern_fix
+    seen = {}
+
+    def fake(root, lang, current, to, files=None):
+        seen.update(lang=lang, current=current, to=to, files=list(files or []))
+        return ([{"rule": "probe:error", "file": "app/A.php", "line": 3, "message": "Parse error: syntax error, unexpected identifier"},
+                 {"rule": "probe:deprecation", "file": "app/B.php", "line": 1, "message": "Deprecated: x"},
+                 {"rule": "probe:error", "file": "app/Other.php", "line": 1, "message": "Parse error"}],
+                {"ran": True, "tool": "/opt/php@8.2/bin/php", "reason": ""})
+    drops = modern_fix._production_drops(Path("/x"), "php", "8.2", ["app/A.php", "app/B.php"], probe=fake)
+    check("üretim sürümünde ayrışmayan dosya düşer; nedeni sürümüyle yazılır; uyarı ve kapsam dışı dosya düşürmez",
+          list(drops) == ["app/A.php"] and "üretim sürümü 8.2 aracında hata" in drops["app/A.php"], str(drops))
+    check("denetim ÜRETİM sürümünün aracıyla ve yalnız değişen dosyalarda koşar (hedef sürümle değil)",
+          seen == {"lang": "php", "current": "8.2", "to": "8.2", "files": ["app/A.php", "app/B.php"]}, str(seen))
+    none = lambda *a, **k: ([], {"ran": False, "tool": "", "reason": "araç yok"})  # noqa: E731
+    check("o sürümün aracı tanımlı değilse hiçbir dosya düşmez (denetim yapılmamıştır)",
+          modern_fix._production_drops(Path("/x"), "php", "7.4", ["app/A.php"], probe=none) == {})
+
+    def boom(*a, **k):
+        raise RuntimeError("zaman aşımı")
+    check("denetimin kendi hatası işi düşürmez; dosya yoksa / dil desteklenmiyorsa çağrı yapılmaz",
+          modern_fix._production_drops(Path("/x"), "php", "8.2", ["app/A.php"], probe=boom) == {}
+          and modern_fix._production_drops(Path("/x"), "go", "1.24", ["a.go"], probe=boom) == {}
+          and modern_fix._production_drops(Path("/x"), "php", "8.2", [], probe=boom) == {})
+    full = Path(modern_fix.__file__).read_text(encoding="utf-8")
+    check("araç düzeltmesi: ilk doğrulamada ve inceleme düzeltmesinden sonra üretim sürümüyle denetler",
+          "prod_bad = _production_drops(root, lang, version, changed)" in full
+          and "for f in _production_drops(root, lang, version, list(new)):" in full
+          and "{**up_bad, **prod_bad}" in full)
+
+
 def test_scan_tree_and_tool_left():
     """core, 2026-11-03: işler açılırken paylaşımlı klon 4,5 ay eski bir dalda duruyordu ve tarama çalışma
     ağacını okudu → 5 dosya hiç işe girmedi. Ayrıca aracın bilerek bıraktığı 32 constructor promotion yeri
@@ -16701,7 +16737,8 @@ def main():
               test_tool_fix_quiet_comments, test_tool_fix_build_gate, test_stale_team_status,
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
-              test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate):
+              test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate,
+              test_tool_fix_production_lint):
         try:
             t()
         except Exception as e:
