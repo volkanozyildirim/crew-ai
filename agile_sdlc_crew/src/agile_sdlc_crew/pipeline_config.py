@@ -983,6 +983,13 @@ SCHEMA: list[dict] = [
         "desc": "PR'ın CI build sonucu (kırmızıysa hata özeti) inceleyiciye girer; PR'ın neden olduğu kırmızı build blocker sayılır. Build PR'ın eski bir hâline aitse belirtilir. #46052: build kırmızıydı, inceleme bundan söz etmedi.",
     },
     {
+        "key": "CREW_TECHDEBT_UPGRADE_DEPS",
+        "label": "Sürüm yükseltme · bağımlılıkları otomatik yükselt",
+        "type": "bool",
+        "default": True,
+        "desc": "Geçişi engelleyen bir composer bağımlılığının şimdiki VE hedef PHP sürümünü birlikte destekleyen, aynı ana sürümde bir sürümü yayınlanmışsa kart 'Bağımlılık PR'ını aç' düğmesi gösterir; otomatik izlenen yükseltmede PR kendiliğinden açılır. Tek taslak PR, yalnız composer.lock değişir; composer geçici bir dizinde üretim sürümünün PHP'siyle, eklenti ve betikler kapalı, özel depolara erişmeden koşar. Ana sürüm değişiyorsa, uyumlu sürüm yoksa ya da composer.json kısıtı izin vermiyorsa otomatik yapılmaz. Asıl doğrulama PR build'idir.",
+    },
+    {
         "key": "CREW_PR_REVIEW_APPROVE_NOTE",
         "label": "PR İnceleme · onay notu",
         "type": "bool",
