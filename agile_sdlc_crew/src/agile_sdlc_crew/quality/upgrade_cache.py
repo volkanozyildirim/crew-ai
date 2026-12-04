@@ -43,6 +43,58 @@ def ttl_h() -> float:
         return 6.0
 
 
+# ── Girdi imzası: kayıt yalnız SÜREYLE değil, taramanın repo dışındaki girdileriyle de geçerlidir ──
+# 2026-12-04: PHP 8.3 / 8.5 kuruldu, hedef seçicisi yine "8.5 — imaj yok · araç yok" dedi; bir gün önce de
+# katalog değişikliği (fix_min → kritik uyarı) önbellekteki satırlara 6 saat boyunca yansımadı. Kayıt taramayı
+# üreten girdileri bilmiyordu. Artık imza kayıtla yazılır; imzası tutmayan kayıt süresi dolmuş sayılır
+# (eski sonuç "yenileniyor" diye döner, arka planda yeniden kurulur; ısıtıcı da yeniler).
+_SIG_FILES = ("php_modern_rules.yaml", "modern_nextjs_rules.yaml", "modern_node_rules.yaml", "upgrade_targets.yaml",
+              "upgrade_image.yaml")
+_SIG_MEMO: dict = {"at": 0.0, "sig": ""}
+_CODE_SHA: list[str] = []
+
+
+def _code_sha() -> str:
+    """Uygulamanın kendi commit'i (süreç başına bir kez): başka bir kodla üretilmiş sonuç taze sayılmaz."""
+    if not _CODE_SHA:
+        import subprocess
+        try:
+            r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(Path(__file__).resolve().parent),
+                               capture_output=True, text=True, timeout=10)
+            _CODE_SHA.append(r.stdout.strip() if r.returncode == 0 else "")
+        except (OSError, subprocess.SubprocessError):
+            _CODE_SHA.append("")
+    return _CODE_SHA[0]
+
+
+def inputs_sig(now: float | None = None) -> str:
+    """Kataloglar + hedef / imaj ayarları (içerik), kurulu sürüm araçları (sürüm → ikili) ve uygulama commit'i.
+    30 sn'de bir yeniden hesaplanır (istek başına dosya okunmasın)."""
+    now = time.time() if now is None else now
+    if _SIG_MEMO["sig"] and 0 <= now - _SIG_MEMO["at"] < 30:
+        return _SIG_MEMO["sig"]
+    h = hashlib.sha256()
+    cfg = CACHE_DIR.parent
+    for name in _SIG_FILES:
+        try:
+            h.update(name.encode() + b"=" + hashlib.sha256((cfg / name).read_bytes()).digest())
+        except OSError:
+            h.update(name.encode() + b"=-")
+    try:
+        from agile_sdlc_crew.quality import upgrade
+        for env, prefix in (("CREW_UPGRADE_PHP_BINS", "php"), ("CREW_UPGRADE_PYTHON_BINS", "python3")):
+            h.update(json.dumps(sorted(upgrade.tool_bins(env, prefix).items())).encode())
+    except Exception as e:  # noqa: BLE001
+        log.info(f"upgrade önbelleği: araç listesi okunamadı ({e})")
+    h.update(_code_sha().encode())
+    _SIG_MEMO.update(at=now, sig=h.hexdigest()[:16])
+    return _SIG_MEMO["sig"]
+
+
+def _fresh(doc: dict, now: float) -> bool:
+    return 0 <= now - float(doc.get("at") or 0) < ttl_h() * 3600 and doc.get("sig") == inputs_sig()
+
+
 def _key(lang: str, repo: str, to: str | None, team: str) -> str:
     return f"{lang}:{repo.lower()}:{to or ''}:{team or ''}"
 
@@ -67,7 +119,8 @@ def _read(cache_dir: Path, key: str) -> dict | None:
 def _write(cache_dir: Path, key: str, lang: str, repo: str, to, team: str, result: dict, at: float) -> None:
     try:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        doc = {"key": key, "lang": lang, "repo": repo, "to": to or "", "team": team or "", "at": at, "result": result}
+        doc = {"key": key, "lang": lang, "repo": repo, "to": to or "", "team": team or "", "at": at,
+               "sig": inputs_sig(), "result": result}
         tmp = _path(cache_dir, key).with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, ensure_ascii=False, default=str), encoding="utf-8")
         tmp.replace(_path(cache_dir, key))
@@ -169,8 +222,7 @@ def get(lang: str, repo: str, to: str | None, team: str, build, *, force: bool =
 
     doc = None if force else _read(cache_dir, key)
     if doc is not None:
-        age = now - doc["at"]
-        if 0 <= age < ttl_h() * 3600:
+        if _fresh(doc, now):
             return _stamp(doc["result"], doc["at"], "taze")
         _refresh_bg(key, build, store, spawn)
         return _stamp(doc["result"], doc["at"], "yenileniyor")
@@ -184,7 +236,7 @@ def warm_once(build_for, *, now: float | None = None, cache_dir: Path | None = N
     Kaydı olmayan repo taranmaz (bütün repoları körlemesine taramak saatler sürer). → yenilenen sayı."""
     cache_dir = cache_dir or CACHE_DIR
     now = time.time() if now is None else now
-    old = sorted((doc for _f, doc in _entries(cache_dir) if not (0 <= now - float(doc.get("at") or 0) < ttl_h() * 3600)),
+    old = sorted((doc for _f, doc in _entries(cache_dir) if not _fresh(doc, now)),
                  key=lambda d: float(d.get("at") or 0))
     n = 0
     for doc in old[:max(0, limit)]:

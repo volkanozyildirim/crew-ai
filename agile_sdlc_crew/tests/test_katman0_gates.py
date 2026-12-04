@@ -16215,6 +16215,48 @@ def test_upsec_cache_and_auto():
         check("önbellek: yazan uç kaydı siler", uc.invalidate("php", "core", cache_dir=d) == 1 and uc.summary(d) == {})
         uc.get("php", "x", None, "", lambda: {"error": "e"}, cache_dir=d)
         check("önbellek: hata sonucu yazılmaz", uc.summary(d) == {})
+        # Girdi imzası (2026-12-04): PHP 8.5 kuruldu, hedef seçicisi yine "araç yok" dedi — kayıt taramanın
+        # repo dışındaki girdilerini (kurulu araçlar, kataloglar, uygulama sürümü) bilmiyordu.
+        n0 = len(calls)
+        uc.get("php", "sig", None, "T", build, cache_dir=d)
+        check("önbellek: girdiler aynıyken kayıt taze", uc.get("php", "sig", None, "T", build, cache_dir=d)["cache"]["state"] == "taze"
+              and len(calls) == n0 + 1)
+        real_sig = uc.inputs_sig
+        try:
+            uc.inputs_sig = lambda now=None: "baska-imza"
+            r_sig = uc.get("php", "sig", None, "T", build, cache_dir=d, spawn=lambda fn: fn())
+            check("önbellek: girdi değişince (araç kuruldu / katalog değişti) süresi dolmamış kayıt da yenilenir",
+                  r_sig["cache"]["state"] == "yenileniyor" and len(calls) == n0 + 2)
+            check("önbellek: yenilenen kayıt yeni imzayla yazılır → yeniden taze",
+                  uc.get("php", "sig", None, "T", build, cache_dir=d)["cache"]["state"] == "taze" and len(calls) == n0 + 2)
+            uc.inputs_sig = lambda now=None: "ucuncu-imza"
+            check("ısıtıcı imzası tutmayan kaydı da yeniler (kimse açmadan)",
+                  uc.warm_once(lambda *a: build(), cache_dir=d) == 1 and len(calls) == n0 + 3)
+        finally:
+            uc.inputs_sig = real_sig
+        legacy = uc._path(d, uc._key("php", "eski", None, "T"))
+        legacy.write_text(json.dumps({"key": uc._key("php", "eski", None, "T"), "lang": "php", "repo": "eski", "to": "",
+                                      "team": "T", "at": _t.time(), "result": {"repo": "eski"}}), encoding="utf-8")
+        check("imzasız (eski biçim) kayıt taze sayılmaz",
+              uc.get("php", "eski", None, "T", build, cache_dir=d, spawn=lambda fn: fn())["cache"]["state"] == "yenileniyor")
+        saved_bins = os.environ.get("CREW_UPGRADE_PHP_BINS")
+        fake_php = d / "php8.9"
+        fake_php.write_text("#!/bin/sh\n")
+        try:
+            uc._SIG_MEMO.update(at=0.0, sig="")
+            s1 = uc.inputs_sig()
+            os.environ["CREW_UPGRADE_PHP_BINS"] = f"8.9={fake_php}"
+            uc._SIG_MEMO.update(at=0.0, sig="")
+            s2 = uc.inputs_sig()
+            check("imza kurulu sürüm araçlarını içerir: yeni bir PHP sürümü tanımlanınca değişir; 30 sn içinde yeniden hesaplanmaz",
+                  s1 != s2 and uc.inputs_sig() == s2 and len(s2) == 16)
+        finally:
+            uc._SIG_MEMO.update(at=0.0, sig="")
+            if saved_bins is None:
+                os.environ.pop("CREW_UPGRADE_PHP_BINS", None)
+            else:
+                os.environ["CREW_UPGRADE_PHP_BINS"] = saved_bins
+        uc.invalidate("php", "sig", cache_dir=d); uc.invalidate("php", "eski", cache_dir=d)
         (d / "bozuk.json").write_text("{", encoding="utf-8")
         check("önbellek: bozuk dosya yok sayılır", uc.summary(d) == {})
 
