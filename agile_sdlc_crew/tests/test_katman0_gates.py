@@ -5444,7 +5444,8 @@ def test_php_modern_ui():
           and "Seçilenleri iş olarak aç" in pane)
     for fn in ("loadModernRepos", "modernScan", "modernTake", "renderModern"):
         check(f"JS: {fn}", f"function {fn}" in html)
-    js = html[html.find("function loadModernRepos"):html.find("function loadModernRepos") + 16000]
+    # Pencere sabit boyutlu: kart kodu büyüdükçe (2026-12-04 engel listesi) modernTake dışarıda kalmasın
+    js = html[html.find("function loadModernRepos"):html.find("function loadModernRepos") + 18000]
     check("uçlar", "/api/techdebt/modern/repos" in js and "/api/techdebt/modern/scan" in js and "/api/techdebt/modern/take" in js)
     check("iki grup başlığı", "Otomatik işler" in js and "İnsan kararı gerektiren yapısal işler" in js)
     check("satır ayrıntısı: Avantajlar / Riskler / Önce / Sonra / Bulunan yerler / Kaynak", all(x in js for x in ("Avantajlar", "Riskler", "Önce", "Sonra", "Bulunan yerler", "Kaynak")))
@@ -16587,6 +16588,85 @@ def test_tool_fix_production_lint():
           and "{**up_bad, **prod_bad}" in full)
 
 
+def test_upgrade_gates_list():
+    """Kullanıcı, 2026-12-04: "geçişe engel maddeleri tek bir listede, bu kadar sıkış tıkış olmayacak şekilde
+    göster. arayüz fazla karışık". Engeller kartta beş ayrı yerde duruyordu; artık sunucu tek liste derler."""
+    print("\n[GL] yükseltme: geçişi engelleyenler tek listede")
+    from agile_sdlc_crew.quality import upgrade_track as ut
+    long_c = " || ".join(f"~{v}.0" for v in ("5.6", "7.0", "7.1", "7.2", "7.3", "7.4", "8.0", "8.1", "8.2", "8.3", "8.4"))
+    sc = {  # channel 8.2 → 8.5 (2026-12-04 taramasının şekli)
+        "repo": "channel", "label": "PHP", "target": "8.5", "ci_pins": [{"path": "Test Pipelines/channel.yml", "line": 11, "version": "8.2"}],
+        "auto": [{"rule": "implicit_nullable", "rule_title": "Örtük nullable parametre (Type $x = null)", "count": 8,
+                  "files": ["a", "b", "c", "d"], "blocking": True, "pre_fixable": True, "tool": True},
+                 {"rule": "x", "rule_title": "Engellemeyen öneri", "count": 3, "files": ["a"], "blocking": False, "pre_fixable": True}],
+        "human": [{"rule": "deprecated_85", "rule_title": "8.5'te kullanımdan kalkanlar", "count": 10, "files": ["a"] * 5,
+                   "blocking": False, "pre_fixable": True}],
+        "sites": [{"where": "devops", "repo": "anatolia", "path": "/build/channel/Dockerfile", "line": 1,
+                   "new": "reg/prod-ar/php-8-5:1.0", "blocked": "imaj yayınlanmamış"},
+                  {"where": "devops", "repo": "russia", "path": "/build/channel/Dockerfile", "line": 1,
+                   "new": "ru/prod-ar/php-8-5:1.0", "blocked": "imaj yayınlanmamış"},
+                  {"where": "ci", "repo": "yml-files", "path": "Test Pipelines/channel.yml", "line": 11, "blocked": ""}],
+        "status": {"target": "8.5", "open_tasks": [{"id": 501, "title": "Sürüm yükseltme: A", "state": "In Progress", "blocking": True, "needs_human": False},
+                                                    {"id": 502, "title": "B", "state": "To Do", "blocking": False}],
+                   "blockers": [{"kind": "dependency", "name": "ezyang/htmlpurifier", "constraint": long_c,
+                                 "detail": f"ezyang/htmlpurifier v4.18.0: PHP {long_c} — 8.5 sürümünü dışlıyor"}],
+                   "images": [{"dir": "php-8-5", "tag": "1.0", "regions": ["anatolia", "russia"], "state": "şablon var",
+                               "reason": "DevOps imajı üretip yayınlamalı: anatolia → mainLocation, russia → yandexLocation"}],
+                   "next": {"step": "ci", "ready": False, "reason": "Hazırlık bitmedi: 1 engelleyen bulgu…"}}}
+    gs = ut.gates(sc)
+    kinds = [g["kind"] for g in gs]
+    check("tek liste: iş açılmamış engelleyen bulgu, açık engelleyen iş, bağımlılık ve taban imaj — sırayla; engellemeyenler yok",
+          kinds == ["bulgu", "is", "bagimlilik", "imaj"] and gs[0]["title"].startswith("Örtük nullable")
+          and gs[0]["detail"] == "8 yer · 4 dosya · iş açılmamış" and gs[0]["how"] == "İş açılınca araç düzeltir (otomatik)"
+          and gs[1]["wi"] == 501 and "#501 · In Progress" in gs[1]["detail"], str(gs))
+    dep = gs[2]
+    check("bağımlılık: başlıkta paket + kurulu sürüm, tek cümle neden; uzun sürüm kısıtı satırı doldurmaz (`more`)",
+          dep["title"] == "ezyang/htmlpurifier v4.18.0" and dep["detail"] == "PHP 8.5 sürümünü desteklemiyor"
+          and "||" not in dep["title"] + dep["detail"] + dep["how"] and dep["more"] == long_c)
+    img = gs[3]
+    check("taban imaj: tek madde (iki bölgenin üretim satırı ayrıca yazılmaz), bölgeler ve DevOps'un yapacağı iş",
+          img["title"] == "php-8-5:1.0" and img["detail"] == "anatolia, russia · şablon var" and "DevOps" in img["how"]
+          and "action" not in img and sum(1 for g in gs if g["kind"] == "imaj") == 1)
+    yok = ut.gates({**sc, "status": {**sc["status"], "images": [{"dir": "php-8-5", "regions": ["anatolia"], "state": "yok",
+                                                                 "repo": "base-images", "project": "FLODevOps",
+                                                                 "branch": "staging", "source_branch": "tempo/base-image-php-8-5"}]}})
+    check("şablonu olmayan imaj: maddede 'Şablon PR'ı aç' eylemi (dizin, repo, dal sunucudan)",
+          next(g for g in yok if g["kind"] == "imaj").get("action") == {
+              "type": "image_pr", "dir": "php-8-5", "regions": ["anatolia"], "repo": "base-images", "project": "FLODevOps",
+              "branch": "staging", "source": "tempo/base-image-php-8-5"})
+    pub = ut.gates({"target": "1.27", "label": "Go", "sites": [
+        {"where": "devops", "repo": "anatolia", "path": "/b/Dockerfile", "line": 1, "new": "golang:1.27.4", "blocked": "imaj yayınlanmamış"},
+        {"where": "devops", "repo": "russia", "path": "/b/Dockerfile", "line": 1, "new": "golang:1.27.4", "blocked": "imaj yayınlanmamış"},
+        {"where": "devops", "repo": "global", "path": "/c/Dockerfile", "line": 3, "blocked": "sürüm satırı elle düzenlenmeli"}],
+        "ci_pins": [{"path": "Test Pipelines/x.yml", "line": 7}], "status": {}})
+    check("imaj listesi yokken: aynı imaj bir kez; elle düzenlenecek satır ve okunamayan test hattı satırı ayrı maddeler",
+          [(g["kind"], g["title"]) for g in pub] == [("imaj", "golang:1.27.4"), ("satir", "global /c/Dockerfile:3"),
+                                                     ("test", "Test Pipelines/x.yml:7")]
+          and pub[1]["how"] == "Satır elle 1.27 yapılmalı", str(pub))
+    late = ut.gates({"target": "8.5", "human": [{"rule": "r", "rule_title": "Yeni sözdizimi isteyen", "count": 2, "files": ["a"],
+                                                  "blocking": False, "pre_fixable": False}], "status": {}})
+    check("düzeltmesi yalnız hedef sürümde çalışan bulgu da listede ve merge koşuluyla",
+          len(late) == 1 and "taban imaj yükseltilmeden merge edilmez" in late[0]["how"])
+    red = ut.gates({"repo": "core", "ci_pins": [{"path": "p", "line": 1, "version": "8.5"}],
+                    "status": {"evidence": {"state": "red", "build": {"id": 9, "url": "https://x/b/9"}}}})
+    wait = ut.gates({"status": {"next": {"step": "prod", "ready": False, "reason": "Test hattı PR'ı #7 henüz merge edilmedi."}}})
+    check("kırmızı test hattı kanıtı madde olur; hiçbir engel yokken sıradaki adımın bekleme nedeni tek madde",
+          [(g["kind"], g["title"]) for g in red] == [("test", "core-test build'i kırmızı")] and red[0]["url"] == "https://x/b/9"
+          and [(g["kind"], g["title"], g["detail"]) for g in wait] == [("adim", "üretim", "Test hattı PR'ı #7 henüz merge edilmedi.")])
+    check("engel yoksa ve adım hazırsa liste boş; bozuk girdi çökmez",
+          ut.gates({"status": {"next": {"step": "ci", "ready": True, "reason": ""}}}) == [] and ut.gates({}) == []
+          and ut.gates({"status": {"error": "x"}, "auto": None, "sites": None}) == [])
+    ui = (Path(ut.__file__).parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+    srv = (Path(ut.__file__).parent.parent / "server.py").read_text(encoding="utf-8")
+    check("sunucu listeyi tarama yanıtına koyar (izleme görünümü dahil); kart yalnız çizer",
+          srv.count("return with_gates(") == 3 and 'd["gates"] = _ut.gates(d)' in srv
+          and "function _upGatesHtml(r)" in ui and "Geçişi engelleyenler" in ui and "const gs=r.gates;" in ui)
+    check("kart sadeleşti: sayımlar / hedef araç / sürüm satırları kapalı 'Ayrıntı'da; ayrı 'Engeller' ve 'Taban imaj' satırı yalnız eski kayıtta",
+          "Ayrıntı — bulgu sayıları, hedef araç" in ui and "!Array.isArray(r.gates)&&bl" in ui
+          and "if(gatesHtml!==null)h+=gatesHtml;" in ui and "${t.breaks?'':_tdmKindChip(t.kind)+' '}" in ui
+          and "humanChip(t.human_reason,!!t.breaks)" in ui and "${isUp?'':(chips||" in ui and "dosya tarandı" in ui)
+
+
 def test_scan_tree_and_tool_left():
     """core, 2026-11-03: işler açılırken paylaşımlı klon 4,5 ay eski bir dalda duruyordu ve tarama çalışma
     ağacını okudu → 5 dosya hiç işe girmedi. Ayrıca aracın bilerek bıraktığı 32 constructor promotion yeri
@@ -16828,7 +16908,7 @@ def main():
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
               test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate,
-              test_tool_fix_production_lint):
+              test_tool_fix_production_lint, test_upgrade_gates_list):
         try:
             t()
         except Exception as e:

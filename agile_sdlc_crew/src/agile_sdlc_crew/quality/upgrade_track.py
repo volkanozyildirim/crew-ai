@@ -759,6 +759,102 @@ def _status(client, repo, lang, *, to, deps, scan, wait_h, kw, image_state_fn=No
     return nxt("prod", True, "", dv, test_note=test_note)
 
 
+def gates(sc: dict, st: dict | None = None) -> list[dict]:
+    """Geçişi engelleyen HER ŞEY tek listede (kullanıcı, 2026-12-04: "geçişe engel maddeleri tek bir listede,
+    bu kadar sıkış tıkış olmayacak şekilde göster"). Kart bunları beş ayrı yerde gösteriyordu: durum cümlesi
+    ("2 engelleyen bulgu…"), sayım satırı, "Engeller" rozeti (bağımlılığın bütün sürüm kısıtıyla), "Taban imaj"
+    satırı ve tablolardaki "engelleyen" rozetleri. Liste taramanın ve durumun zaten hesapladığı alanlardan
+    derlenir (yeni kural yok); UI yalnız çizer.
+
+    Madde: {kind, label, title, detail, how, [wi], [pr], [more], [action]} — `kind`:
+    bulgu (iş açılmamış engelleyen kod bulgusu) · is (açık engelleyen yükseltme işi) · bagimlilik ·
+    imaj (yayınlanmamış taban imaj) · satir (elle düzenlenmesi gereken sürüm satırı) · test (test hattı
+    kanıtı) · adim (yukarıdakilerin hiçbiri değilken sıradaki adımın bekleme nedeni)."""
+    st = st if isinstance(st, dict) else (sc.get("status") if isinstance(sc.get("status"), dict) else {})
+    tgt = str(sc.get("target") or st.get("target") or "")
+    label = str(sc.get("label") or "")
+    out: list[dict] = []
+
+    def add(kind, lab, title, detail="", how="", **extra):
+        out.append({"kind": kind, "label": lab, "title": str(title or ""), "detail": str(detail or ""),
+                    "how": str(how or ""), **{k: v for k, v in extra.items() if v}})
+
+    # 1) Henüz iş açılmamış kod bulguları: engelleyenler + düzeltmesi yalnız hedef sürümde çalışanlar
+    for sec in ("auto", "infra", "human"):
+        for r in sc.get(sec) or []:
+            late = r.get("pre_fixable") is False
+            if not (r.get("blocking") or late):
+                continue
+            n, files = int(r.get("count") or 0), len(r.get("files") or [])
+            if late:
+                how = "İnsan işi — düzeltme yalnız hedef sürümde çalışır; taban imaj yükseltilmeden merge edilmez"
+            elif sec == "auto":
+                how = ("İş açılınca araç düzeltir" if r.get("tool") else "İş açılınca pipeline düzeltir") + " (otomatik)"
+            elif sec == "infra":
+                how = "Altyapı ön koşulu var — iş açılınca DevOps isteği de açılır"
+            else:
+                how = "İnsan işi — iş açılır, kapsamı insan belirler"
+            add("bulgu", "Kod bulgusu", r.get("rule_title") or r.get("rule"), f"{n} yer · {files} dosya · iş açılmamış",
+                how, rule=str(r.get("rule") or ""))
+    # 2) Açık engelleyen yükseltme işleri
+    for t in st.get("open_tasks") or []:
+        if t.get("blocking"):
+            add("is", "Açık iş", t.get("title"), f"#{t.get('id')} · {t.get('state') or '?'}",
+                "İnsan bekliyor — iş kapanınca kalkar" if t.get("needs_human") else "İş kapanınca kalkar",
+                wi=int(t.get("id") or 0))
+    # 3) Bağımlılıklar: başlıkta paket + kurulu sürüm; uzun sürüm kısıtı `more`'da (kart ayrıntıda gösterir)
+    for b in st.get("blockers") or sc.get("blockers") or []:
+        det = str(b.get("detail") or "")
+        m = re.match(r"^\S+\s+(v?\d[\w.\-]*)\s*:", det)
+        name = str(b.get("name") or b.get("kind") or "bağımlılık") + (f" {m.group(1)}" if m else "")
+        add("bagimlilik", "Bağımlılık", name, f"{label} {tgt} sürümünü desteklemiyor".strip(),
+            f"{tgt} sürümünü destekleyen bir sürüme yükseltilmeli", more=str(b.get("constraint") or det))
+    # 4) Yayınlanmamış taban imajlar (durum zaten hesaplı); imaj listesi yoksa engelli üretim satırları
+    imgs = st.get("images") or []
+    for im in imgs:
+        regions = ", ".join(im.get("regions") or [])
+        name = str(im.get("dir") or "taban imaj") + (f":{im['tag']}" if im.get("tag") else "")
+        add("imaj", "Taban imaj", name, (f"{regions} · " if regions else "") + str(im.get("state") or "yayınlanmamış"),
+            im.get("reason") or "İmaj üretilip bölge kayıt depolarında yayınlanmalı (DevOps)",
+            pr=im.get("pr") if isinstance(im.get("pr"), dict) else None,
+            action={"type": "image_pr", "dir": str(im.get("dir") or ""), "regions": list(im.get("regions") or []),
+                    "repo": str(im.get("repo") or ""), "project": str(im.get("project") or ""),
+                    "branch": str(im.get("branch") or ""), "source": str(im.get("source_branch") or "")}
+            if str(im.get("state") or "") == "yok" and im.get("dir") else None)
+    seen_img: set[str] = set()
+    for s in sc.get("sites") or []:
+        why = str(s.get("blocked") or "")
+        if not why:
+            continue
+        where = f"{s.get('repo') or ''} {s.get('path') or ''}".strip() + (f":{s.get('line')}" if s.get("line") else "")
+        if s.get("where") == "devops" and "yayınlanmamış" in why:
+            new = str(s.get("new") or "")
+            if imgs or new in seen_img:      # imaj maddesi zaten var / aynı imaj bir kez
+                continue
+            seen_img.add(new)
+            add("imaj", "Taban imaj", new or where, why, "İmaj yayınlanınca üretim adımı açılır")
+        else:
+            add("satir", "Sürüm satırı", where, why, f"Satır elle {tgt} yapılmalı" if tgt else "Satır elle düzenlenmeli")
+    # 5) Test hattı: okunamayan sabitleme, kırmızı kanıt
+    pins = sc.get("ci_pins")
+    if pins is None and (sc.get("sites") or []):
+        add("test", "Test hattı", "Test hattı dosyaları okunamadı", "", "Durum bilinmeden sürüm adımı atılmaz")
+    for p in pins or []:
+        if not p.get("version"):
+            add("test", "Test hattı", f"{p.get('path')}:{p.get('line')}", "sürüm satırı okunamadı",
+                f"Satır elle {tgt} yapılmalı" if tgt else "Satır elle düzenlenmeli")
+    ev = st.get("evidence") if isinstance(st.get("evidence"), dict) else None
+    if ev and ev.get("state") == "red":
+        b = ev.get("build") if isinstance(ev.get("build"), dict) else {}
+        add("test", "Test hattı", f"{sc.get('repo') or ''}-test build'i kırmızı", f"build #{b.get('id')}" if b.get("id") else "",
+            "Testler hedef sürümde yeşil olmadan üretim adımı açılmaz", url=str(b.get("url") or ""))
+    # 6) Hiçbiri değilse: sıradaki adımın kendi bekleme nedeni (PR merge edilmedi, build bekleniyor …)
+    nx = st.get("next") if isinstance(st.get("next"), dict) else {}
+    if not out and nx.get("ready") is False and nx.get("reason"):
+        add("adim", "Sıradaki adım", STEP_LABEL.get(str(nx.get("step")), str(nx.get("step") or "")), nx.get("reason"))
+    return out
+
+
 def watch_view(client, repo: str, lang: str, *, to: str | None = None, deps=None, **kw) -> dict | None:
     """Tarama ucunun 'üretim izlenen hedefe ulaştı' yanıtı: repo × dil için açık izleme işi var ve üretim
     onun hedefinde (ya da üstünde) ise — tarama o hedef için artık yapılamaz (hedef seçilemez) ama kod
