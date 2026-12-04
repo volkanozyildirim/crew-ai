@@ -75,6 +75,37 @@ def upgrade_target(payload: str) -> str:
     return v if isinstance(v, str) and _UPGRADE_TO.match(v) else ""
 
 
+def _production_drops(root: Path, lang: str, version: str, changed: list[str], *, probe=None) -> dict[str, str]:
+    """Değişen dosyaları ÜRETİM sürümünün kendi aracıyla denetle: üretimde ayrışmayan dosya → {dosya: neden};
+    bu dosya PR'a girmez.
+
+    `verify.verify` makinenin varsayılan PHP'siyle (8.6) çalışır ve "bu kod üretimde ayrışır mı" sorusunu
+    yanıtlamaz — ölçüldü (2026-12-03): 8.3'e özgü bir yapı (`const string X`) 8.6'da "hata yok", kurulu
+    php@8.2'de parse hatası. Üretim 8.2'deyken böyle bir dosya PR'a girerse ancak testlerin yüklediği
+    dosyalarda CI yakalar; yüklenmeyen dosya üretime kadar gider. Sürümün ikilisi `CREW_UPGRADE_PHP_BINS` /
+    `CREW_UPGRADE_PYTHON_BINS` içinden okunur (ör. `8.2=/opt/homebrew/opt/php@8.2/bin/php`); o sürümün
+    aracı yoksa denetim yapılmamıştır ve hiçbir dosya düşmez (log'a yazılır). Yalnız HATA düşürür —
+    üretim sürümünün uyarısı (deprecation) zaten bugün de vardır."""
+    from agile_sdlc_crew.quality import upgrade
+    if not version or not changed or lang not in ("php", "python"):
+        return {}
+    try:
+        hits, st = (probe or upgrade.probe)(root, lang, version, version, files=list(changed))
+    except Exception as e:  # noqa: BLE001 — ek güvenlik ağı: hatası işi düşürmez (fail-open)
+        log.warning(f"  ⚠️ Üretim {version} aracıyla denetim hata verdi — atlandı, dosya düşürülmedi: {str(e)[:200]}")
+        return {}
+    if not st.get("ran"):
+        log.info(f"  🏭 Üretim {version} aracıyla denetlenemedi (o sürümün aracı tanımlı değil) — "
+                 "üretimde ayrışma yalnız araç sürümü ve CI ile güvende")
+        return {}
+    out: dict[str, str] = {}
+    for h in hits:
+        f = str(h.get("file") or "")
+        if h.get("rule") == "probe:error" and f in changed and f not in out:
+            out[f] = f"üretim sürümü {version} aracında hata: {str(h.get('message') or '')[:160]}"
+    return out
+
+
 def _upgrade_drops(root: Path, lang: str, version: str, upgrade_to: str, changed: list[str], *,
                    probe=None) -> dict[str, str]:
     """Değişen dosyaları HEDEF sürümün aracıyla da denetle (upgrade.probe, files=): hedefte hata veren
@@ -688,15 +719,18 @@ def _run_scoped(client, db, pipeline, verify, pc, wl, modern, _add_wi_comment, _
         originals = {f: _git(root, "show", f"origin/main:{f}").stdout for f in changed}
         res = verify.verify(root, changed) if changed else {"ok": True, "ran": [], "issues": [], "skipped": []}
         up_bad = _upgrade_drops(root, lang, version, upgrade_to, changed) if upgrade_to else {}
+        prod_bad = _production_drops(root, lang, version, changed)
     dropped: list[str] = []
     dropped_why: dict[str, str] = {}
-    for f, why in up_bad.items():
+    for f, why in {**up_bad, **prod_bad}.items():   # ikisinde de hata veren dosyada üretim nedeni yazılır
         changed.remove(f)
         contents.pop(f, None)
         dropped.append(f)
         dropped_why[f] = why
     if up_bad:
         log.info(f"  🔭 {len(up_bad)} dosya hedef {upgrade_to} aracında hata verdi — PR'a alınmadı")
+    if prod_bad:
+        log.info(f"  🏭 {len(prod_bad)} dosya üretim sürümü {version} aracında hata verdi — PR'a alınmadı")
     for f in list(changed) if lang == "php" else []:
         lost = lost_property_defaults(originals.get(f, ""), contents[f])
         if lost:
@@ -815,6 +849,10 @@ def _run_scoped(client, db, pipeline, verify, pc, wl, modern, _add_wi_comment, _
                 left = {**more, "fixed": left["fixed"] + more["fixed"]}
             new = {f: (root / f).read_text(encoding="utf-8") for f in _changed_in_scope(root, list(contents))}
             fix_res = verify.verify(root, list(new)) if new else {"ok": True}
+            # İnceleme düzeltmesini model yazar: üretim sürümünde ayrışmayan dosya itilmez (araç çıktısı kalır)
+            for f in _production_drops(root, lang, version, list(new)):
+                log.info(f"  🏭 İnceleme düzeltmesi üretim sürümü {version} aracında hata verdi — alınmadı: {f}")
+                new.pop(f, None)
         upd = {f: c for f, c in new.items() if contents.get(f) != c}
         if not n or not upd or not fix_res.get("ok"):
             log.info("  🧰 İnceleme düzeltmesi ilerleme sağlamadı — insan incelemesine")
