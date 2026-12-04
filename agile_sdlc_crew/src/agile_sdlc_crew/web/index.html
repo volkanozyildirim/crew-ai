@@ -2490,6 +2490,7 @@ function _upGatesHtml(r){
   if(!Array.isArray(gs))return null;   // eski önbellek kaydı: çağıran eski çizime düşer
   const box='margin:10px 0 8px;border:1px solid var(--border);border-radius:10px;overflow:hidden;font-size:13px;line-height:1.5';
   if(!gs.length)return r.up_to_date?'':`<div style="${box};padding:12px 16px;color:var(--accent)">Geçişi engelleyen bir şey yok.</div>`;
+  let depShown=false;   // tek PR bütün uygun paketleri yükseltir: düğme yalnız ilk uygun satırda
   const rows=gs.map(g=>{
     const pr=g.pr&&g.pr.id?` · ${_upLink(g.pr.url,'PR #'+g.pr.id)}`:'';
     const wi=g.wi&&typeof wiLink==='function'?` · ${wiLink(g.wi)}`:'';
@@ -2497,10 +2498,13 @@ function _upGatesHtml(r){
     const more=g.more?`<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--text-dim)">sürüm kısıtı</summary><div style="color:var(--text-dim);word-break:break-word;margin-top:2px">${escHtml(String(g.more))}</div></details>`:'';
     const a=g.action||{};
     const btn=(a.type==='image_pr'&&a.dir)?`<div style="margin-top:8px"><button class="sm-btn small tdmUpImg" data-dir="${escHtml(String(a.dir))}" data-regions="${escHtml((a.regions||[]).join(', '))}" data-repo="${escHtml(String(a.repo||''))}" data-project="${escHtml(String(a.project||''))}" data-branch="${escHtml(String(a.branch||''))}" data-source="${escHtml(String(a.source||''))}" onclick="upgradeImage(this)">Şablon PR'ı aç</button></div>`:'';
+    let depBtn='';
+    if(a.type==='dep_pr'&&!depShown){depShown=true;const n=parseInt(a.count,10)||1;
+      depBtn=`<div style="margin-top:8px"><button class="sm-btn small tdmUpDep" data-count="${n}" onclick="upgradeDeps(this)">Bağımlılık PR'ını aç${n>1?` (${n} paket)`:''}</button></div>`}
     return `<div style="display:grid;grid-template-columns:120px minmax(0,1.1fr) minmax(0,1fr);gap:20px;padding:13px 16px;border-top:1px solid var(--border);align-items:start">
       <div style="color:var(--text-dim)">${escHtml(String(g.label||''))}</div>
       <div><div style="font-weight:600;word-break:break-word">${escHtml(String(g.title||''))}</div>${(g.detail||wi||pr||link)?`<div style="color:var(--text-dim);margin-top:3px">${escHtml(String(g.detail||''))}${wi}${pr}${link}</div>`:''}${more}</div>
-      <div>${escHtml(String(g.how||''))}${btn}</div></div>`;
+      <div>${escHtml(String(g.how||''))}${btn}${depBtn}</div></div>`;
   }).join('');
   return `<div style="${box}"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 16px;background:var(--bg)"><b>Geçişi engelleyenler</b><span class="chip" style="background:var(--human-soft);color:var(--danger)">${gs.length}</span><span style="color:var(--text-dim)">hepsi kalkınca sürüm adımı açılır</span></div>${rows}</div>`;
 }
@@ -2551,6 +2555,11 @@ async function upgradeImage(btn){
   const where=[d.project,d.repo].filter(Boolean).join('/')||'taban imaj reposu';
   return _upPost('/api/techdebt/upgrade/image',
     `${dir}: ${where} reposunda '${d.source||'?'}' dalından '${d.branch||'?'}' dalına taslak (draft) PR açılacak. Bekleyen bölgeler: ${regions||'-'}. İmaj üretilmez; DevOps yayınlar. Devam edilsin mi?`,{dir});
+}
+async function upgradeDeps(btn){
+  const {repo}=_tdmSel();const n=parseInt((btn&&btn.dataset.count)||'1',10)||1;
+  return _upPost('/api/techdebt/upgrade/deps',
+    `${repo}: geçişi engelleyen ${n} bağımlılık, şimdiki ve hedef sürümü birlikte destekleyen sürüme yükseltilecek. Kod reposunda taslak (draft) bir PR açılır; yalnız composer.lock değişir. İşlem yaklaşık bir dakika sürer. Devam edilsin mi?`);
 }
 function _upStatusHtml(r,it){
   const tracked=!!(it&&it.tracked)||!!r.watch_target;
@@ -2616,8 +2625,8 @@ async function _upPost(path,confirmText,extra){
   if(!team){msg.textContent='Takım seçin.';return}
   if(confirmText&&!confirm(confirmText))return;
   const to=document.getElementById('tdmTo').value||'';
-  const isBump=path.endsWith('/bump'),isImg=path.endsWith('/image');
-  const btns=[...document.querySelectorAll('#tdmUpStart,#tdmUpStop,#tdmUpBump,.tdmUpImg')];
+  const isBump=path.endsWith('/bump'),isImg=path.endsWith('/image')||path.endsWith('/deps'),isDep=path.endsWith('/deps');
+  const btns=[...document.querySelectorAll('#tdmUpStart,#tdmUpStop,#tdmUpBump,.tdmUpImg,.tdmUpDep')];
   const pre=btns.map(b=>b.disabled);
   btns.forEach(b=>b.disabled=true);msg.textContent='Gönderiliyor…';
   let refresh=false;
@@ -2635,7 +2644,8 @@ async function _upPost(path,confirmText,extra){
     if(path.endsWith('/start')&&r.kicked){const rp=repo;setTimeout(()=>{if(_tdm.mode==='up'&&_tdmSel().repo===rp)upgradeScan(false,true)},60000)}
     else if(path.endsWith('/stop'))t=`İzleme işi kapatıldı: #${r.id}`;
     else if(isBump)t=`Sürüm adımı kuyruğa alındı (iş #${r.job_id}) — ${_UP_STEP_LABEL[r.step]||r.step}`;
-    if(isImg)t=r.pr&&r.pr.id?`Şablon PR'ı: #${r.pr.id} (${r.state||''})`:`Şablon PR'ı açılmadı: ${r.state||''} ${r.reason||''}`;
+    if(isDep)t=r.pr&&r.pr.id?`Bağımlılık PR'ı: #${r.pr.id} — ${(r.changed||[]).map(c=>`${c.name} ${c.old} → ${c.new}`).join(', ')||r.state||''}`:`Bağımlılık PR'ı açılmadı: ${r.state||''}`;
+    else if(isImg)t=r.pr&&r.pr.id?`Şablon PR'ı: #${r.pr.id} (${r.state||''})`:`Şablon PR'ı açılmadı: ${r.state||''} ${r.reason||''}`;
     msg.textContent=t;
     refresh=true;
   }catch(e){msg.textContent=String(e);refresh=isBump||isImg}

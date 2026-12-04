@@ -1408,17 +1408,40 @@ def blockers(root: Path, lang: str, to: str) -> list[dict]:
     if lang != "php":
         return []
     try:
-        doc = json.loads((Path(root) / "composer.lock").read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError):
+        lock_text = (Path(root) / "composer.lock").read_text(encoding="utf-8")
+    except OSError:
         return []
+    try:
+        json_text = (Path(root) / "composer.json").read_text(encoding="utf-8")
+    except OSError:
+        json_text = ""
+    return lock_blockers(lock_text, to, composer_json=json_text)
+
+
+def lock_blockers(lock_text: str, to: str, *, composer_json: str = "") -> list[dict]:
+    """`composer.lock` METNİNDEN engeller (klon gerekmez — bağımlılık yükseltmesi hedef dalın commit'inden okur).
+    Madde ayrıca kurulu sürümü, kökte doğrudan istenip istenmediğini ve kök kısıtını taşır: otomatik yükseltme
+    (upgrade_deps) "kısıt yeni sürüme izin veriyor mu" sorusunu buradan yanıtlar."""
+    try:
+        doc = json.loads(lock_text) or {}
+    except ValueError:
+        return []
+    root_req: dict = {}
+    try:
+        cj = json.loads(composer_json) if composer_json else {}
+        root_req = cj.get("require") if isinstance(cj, dict) and isinstance(cj.get("require"), dict) else {}
+    except ValueError:
+        root_req = {}
     out = []
-    for p in doc.get("packages") or []:
+    for p in doc.get("packages") or [] if isinstance(doc, dict) else []:
         if not isinstance(p, dict):
             continue
         c = (p.get("require") or {}).get("php") if isinstance(p.get("require"), dict) else None
         name = str(p.get("name") or "")
         if c and name and not php_constraint_allows(str(c), to):
             out.append({"kind": "dependency", "name": name, "constraint": str(c),
+                        "version": str(p.get("version") or ""), "direct": name in root_req,
+                        "root_constraint": str(root_req.get(name) or ""),
                         "detail": f"{name} {p.get('version', '')}: PHP {c} — {to} sürümünü dışlıyor".replace("  ", " ")})
     return out
 

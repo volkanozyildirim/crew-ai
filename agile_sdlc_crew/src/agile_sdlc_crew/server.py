@@ -2574,6 +2574,33 @@ async def techdebt_upgrade_image(req: TechdebtUpgradeImageRequest):
         return _techdebt_error(e)
 
 
+@app.post("/api/techdebt/upgrade/deps")
+async def techdebt_upgrade_deps(req: TechdebtUpgradeStepRequest):
+    """Geçişi engelleyen composer bağımlılıklarından uyumlu sürümü olanları tek taslak PR'la yükselt
+    (yalnız composer.lock; ayrıntı quality/upgrade_deps.py)."""
+    from agile_sdlc_crew.quality import upgrade_deps as _ud
+    from agile_sdlc_crew.quality import upgrade_track as _ut
+    bad = _upgrade_step_check(req)
+    if bad:
+        return bad
+    if not _ud.enabled():
+        return JSONResponse({"error": "Bağımlılık yükseltme kapalı (CREW_TECHDEBT_UPGRADE_DEPS)"}, status_code=403)
+    try:
+        res = await asyncio.to_thread(_ut.open_deps, AzureDevOpsClient(), req.repo.strip(),
+                                      (req.lang or "php").strip(), to=(req.to or "").strip() or None)
+        _upgrade_cache_drop(req.lang, req.repo)
+        if not res.get("pr"):
+            why = "; ".join(f"{s['name']}: {s['reason'] or s['state']}" for s in res.get("skipped") or [])
+            return JSONResponse({"error": "Otomatik yükseltilebilecek bağımlılık yok" + (f" — {why}" if why else "")},
+                                status_code=409)
+        return JSONResponse(res)
+    except _ud.DepError as e:
+        _upgrade_cache_drop(req.lang, req.repo)
+        return JSONResponse({"error": str(e)}, status_code=502)
+    except Exception as e:  # noqa: BLE001
+        return _techdebt_error(e)
+
+
 @app.get("/api/daily")
 async def daily_summary(hours: int = 24):
     """Günlük özet (Daily Scrum): son N saatte biten/koşan/kuyruktaki işler,

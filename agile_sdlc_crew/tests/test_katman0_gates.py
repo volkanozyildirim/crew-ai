@@ -75,6 +75,8 @@ os.environ["CREW_TECHDEBT_UPGRADE_AUTO_ON_START"] = "0"
 # Sürüm ikililerinin kendiliğinden bulunması (Homebrew yolları) testlerde kapalı: sonuç bu makinede hangi
 # PHP / Python sürümünün kurulu olduğuna bağlı olmamalı. Sınayan test sahte bir kök dizinle kendisi açar.
 os.environ["CREW_UPGRADE_BIN_DISCOVERY"] = "0"
+# Bağımlılık yükseltme planı Packagist'e gider: eski kontroller ağa çıkmasın. Sınayan test sahte kaynakla açar.
+os.environ["CREW_TECHDEBT_UPGRADE_DEPS"] = "0"
 import tempfile as _tempfile  # noqa: E402
 from agile_sdlc_crew.quality import upgrade_cache as _upgrade_cache  # noqa: E402
 _upgrade_cache.CACHE_DIR = Path(_tempfile.mkdtemp(prefix="upcache-"))
@@ -16667,6 +16669,249 @@ def test_upgrade_gates_list():
           and "humanChip(t.human_reason,!!t.breaks)" in ui and "${isUp?'':(chips||" in ui and "dosya tarandı" in ui)
 
 
+def test_upgrade_dep_bump():
+    """Kullanıcı, 2026-12-04: "composer'daki bu bağımlılıkların geçiş yapılacak versiyona uyumlu versiyonu varsa
+    sistem otomatik yükseltsin". core 8.2 → 8.5: htmlpurifier 4.17.0 → 4.19.1, mpdf 8.2.2 → 8.3.2."""
+    print("\n[DB] yükseltme: engel bağımlılıkları otomatik yükseltilir (composer)")
+    import base64 as _b64
+    from agile_sdlc_crew.quality import upgrade, upgrade_deps as ud, upgrade_track as ut
+    c84 = "~8.0.0 || ~8.1.0 || ~8.2.0 || ~8.3.0"
+    c85 = c84 + " || ~8.4.0 || ~8.5.0"
+
+    def pk(rows):   # Packagist p2 küçültülmüş biçimi: yalnız değişen alan gelir
+        return lambda name: {"packages": {name: rows}}
+    hp = pk([{"version": "v4.19.1", "require": {"php": c85}}, {"version": "4.19.0"},
+             {"version": "4.19.0-RC1"}, {"version": "v4.18.0", "require": {"php": c84 + " || ~8.4.0"}},
+             {"version": "v4.17.0", "require": {"php": c84}}, {"version": "dev-master", "require": "__unset"}])
+    vs = ud.versions("ezyang/htmlpurifier", hp)
+    check("Packagist: küçültülmüş yanıt açılır (alan bir öncekinden devralınır), kararsız sürümler atılır, en yeni önce",
+          [v["version"] for v in vs] == ["4.19.1", "4.19.0", "4.18.0", "4.17.0"] and vs[1]["php"] == c85 and vs[3]["php"] == c84,
+          str(vs))
+    check("aday: şimdiki VE hedef sürümü destekleyen en yeni sürüm, aynı ana sürümde",
+          ud.candidate("ezyang/htmlpurifier", "4.17.0", "8.2", "8.5", fetch=hp) == {"state": ud.OK, "version": "4.19.1"})
+    major = pk([{"version": "9.0.0", "require": {"php": "^8.4"}}, {"version": "8.2.2", "require": {"php": c84}}])
+    both = pk([{"version": "9.0.0", "require": {"php": c85}}, {"version": "8.2.2", "require": {"php": c84}}])
+    zero = pk([{"version": "0.4.0", "require": {"php": c85}}, {"version": "0.3.1", "require": {"php": c84}}])
+    check("aday: hedefi destekleyen sürüm şimdikini desteklemiyorsa uyumlu sürüm YOK (imajdan önce merge edilemezdi)",
+          ud.candidate("a/b", "8.2.2", "8.2", "8.5", fetch=major)["state"] == ud.NONE)
+    check("aday: ana sürüm değişiyorsa otomatik değil; 0.x'te küçük sürüm de kırıcı; kaynak okunamazsa bilinmiyor",
+          ud.candidate("a/b", "8.2.2", "8.2", "8.5", fetch=both) == {"state": ud.MAJOR, "version": "9.0.0"}
+          and ud.candidate("a/b", "0.3.1", "8.2", "8.5", fetch=zero)["state"] == ud.MAJOR
+          and ud.candidate("a/b", "1.0.0", "8.2", "8.5", fetch=lambda n: None)["state"] == ud.UNKNOWN
+          and ud.candidate("../x", "1.0.0", "8.2", "8.5", fetch=hp)["state"] == ud.UNKNOWN)
+
+    def lock(pkgs, dev=(), h="c0fcdd975b52e23503e40284fe1a2887", api="2.6.0"):
+        return json.dumps({"_readme": ["x"], "content-hash": h, "packages": list(pkgs), "packages-dev": list(dev),
+                           "aliases": [], "minimum-stability": "stable", "plugin-api-version": api}, indent=4) + "\n"
+
+    def p(name, ver, php, typ="library", url="https://api.github.com/x.zip", req=None):
+        return {"name": name, "version": ver, "type": typ, "dist": {"url": url}, "require": {"php": php, **(req or {})}}
+    old = lock([p("ezyang/htmlpurifier", "v4.17.0", c84), p("mpdf/mpdf", "v8.2.2", c84), p("psr/log", "3.0.0", ">=8.0")])
+    cj = json.dumps({"name": "butterfly/butterfly", "require": {"mpdf/mpdf": "^8.1", "psr/log": "^3.0"},
+                     "repositories": {"private": {"type": "composer", "url": "https://example.repo.packagist.com/x/"},
+                                      "0": {"type": "git", "url": "git@ssh.dev.azure.com:v3/Org/P/cargo-base"}}})
+    bl = upgrade.lock_blockers(old, "8.5", composer_json=cj)
+    check("engel maddesi kurulu sürümü, doğrudan / dolaylı bilgisini ve kök kısıtını taşır",
+          [(b["name"], b["version"], b["direct"], b["root_constraint"]) for b in bl]
+          == [("ezyang/htmlpurifier", "v4.17.0", False, ""), ("mpdf/mpdf", "v8.2.2", True, "^8.1")], str(bl))
+    mp = pk([{"version": "v8.3.2", "require": {"php": c85}}, {"version": "v8.2.2", "require": {"php": c84}}])
+    fetch = lambda n: (hp if "html" in n else mp)(n)  # noqa: E731
+
+    class Az:
+        def __init__(self, pr=None, refs=None, boom=False):
+            self.pr, self.boom, self.writes, self.org_url = pr, boom, [], "https://dev.azure.com/Org"
+            self.refs = refs or {"refs/heads/main": "base1"}
+
+        def find_pull_request(self, repo, branch, project=None):
+            if self.boom:
+                raise RuntimeError("503")
+            return self.pr
+
+        def _repo_project_strict(self, repo):
+            return "EcomLojistik"
+
+        def list_branches(self, repo, project=None):
+            return [{"name": k, "objectId": v} for k, v in self.refs.items()]
+
+        def get_file_bytes(self, repo, path, branch=None, project=None, version=None, version_type=None):
+            assert version == "base1" and version_type == "commit"
+            return (cj if path.endswith(".json") else old).encode("utf-8")
+
+        def create_branch(self, repo, branch, target, project=None, source_object_id=None):
+            self.writes.append(("branch", branch, target, source_object_id))
+            return {"value": [{"success": True}]}
+
+        def push_changes(self, repo, branch, changes, message, project=None, old_object_id=None):
+            self.writes.append(("push", branch, [(x["changeType"], x["path"]) for x in changes], old_object_id))
+            self.pushed = _b64.b64decode(changes[0]["content"]).decode("utf-8")
+
+        def create_pull_request(self, repo, branch, target, title=None, description=None, work_item_ids=None,
+                                draft=False, project=None):
+            self.writes.append(("pr", branch, target, draft, work_item_ids))
+            self.body = description
+            return {"pullRequestId": 4711}
+
+        def add_comment(self, wid, text):
+            self.writes.append(("comment", wid, text))
+    rows = {r["name"]: r for r in ud.plan(Az(), "core", "8.2", "8.5", bl, fetch=fetch)}
+    check("plan: uyumlu sürümü olan iki paket yükseltilebilir (dolaylı olan da; kök kısıt ^8.1 → 8.3.2'ye izin veriyor)",
+          rows["ezyang/htmlpurifier"]["state"] == ud.OK and rows["ezyang/htmlpurifier"]["candidate"] == "4.19.1"
+          and rows["mpdf/mpdf"]["state"] == ud.OK and rows["mpdf/mpdf"]["candidate"] == "8.3.2"
+          and "yalnız composer.lock" in rows["mpdf/mpdf"]["reason"], str(rows))
+    narrow = ud.plan(Az(), "core", "8.2", "8.5", [dict(bl[1], root_constraint="~8.2.0")], fetch=fetch)[0]
+    check("plan: composer.json kısıtı yeni sürüme izin vermiyorsa otomatik değil (kısıt dar)",
+          narrow["state"] == ud.NARROW and "~8.2.0" in narrow["reason"])
+    op = ud.plan(Az(pr={"id": 9, "status": "active", "url": "https://x/9"}), "core", "8.2", "8.5", bl, fetch=fetch)
+    rj = ud.plan(Az(pr={"id": 9, "status": "abandoned"}), "core", "8.2", "8.5", bl, fetch=fetch)
+    er = ud.plan(Az(boom=True), "core", "8.2", "8.5", bl, fetch=fetch)
+    check("plan: açık PR varken yeniden açılmaz; reddedilmiş PR bir daha AÇILMAZ; PR okunamazsa bilinmiyor (yazılmaz)",
+          {r["state"] for r in op} == {ud.PR_OPEN} and op[0]["pr"] == {"id": 9, "url": "https://x/9"}
+          and {r["state"] for r in rj} == {ud.PR_REJECTED} and {r["state"] for r in er} == {ud.UNKNOWN})
+    check("plan: npm engeli (sürümsüz) ve bozuk ad eylem almaz", ud.plan(Az(), "x", "20.0", "24.0", [
+        {"kind": "dependency", "name": "node-sass", "constraint": "^7"}, {"kind": "dependency", "name": "a/b;rm", "version": "1"}],
+        fetch=fetch) == [])
+
+    new = lock([p("ezyang/htmlpurifier", "v4.19.1", c85), p("mpdf/mpdf", "v8.3.2", c85), p("psr/log", "3.0.0", ">=8.0")],
+               h="1e117974d8a904e3aa484c217fc0c715", api="2.11.0")
+    names = ["ezyang/htmlpurifier", "mpdf/mpdf"]
+    ch = ud.check_lock(old, new, names, "8.2", "8.5")
+    check("kilit denetimi: yalnız istenen iki paket değişmiş", [(c["name"], c["old"], c["new"]) for c in ch]
+          == [("ezyang/htmlpurifier", "v4.17.0", "v4.19.1"), ("mpdf/mpdf", "v8.2.2", "v8.3.2")])
+    fin = ud.final_lock(old, new)
+    check("composer.json değişmedi: content-hash ve plugin-api-version ASLINDAKİ değerde kalır",
+          '"content-hash": "c0fcdd975b52e23503e40284fe1a2887"' in fin and '"plugin-api-version": "2.6.0"' in fin
+          and "v4.19.1" in fin and "1e117974" not in fin)
+
+    def bad(mut, **kw):
+        try:
+            ud.check_lock(old, mut, kw.pop("names", names), "8.2", "8.5", **kw)
+            return ""
+        except ud.DepError as e:
+            return str(e)
+    base_new = [p("ezyang/htmlpurifier", "v4.19.1", c85), p("mpdf/mpdf", "v8.3.2", c85), p("psr/log", "3.0.0", ">=8.0")]
+    check("kilit denetimi reddeder: paket eklenmesi, eklenti türü, https olmayan indirme, üretimi desteklemeyen sürüm",
+          "ekliyor" in bad(lock(base_new + [p("evil/pkg", "1.0.0", "*")]))
+          and "eklentisi" in bad(lock([p("ezyang/htmlpurifier", "v4.19.1", c85, typ="composer-plugin")] + base_new[1:]))
+          and "https değil" in bad(lock([p("ezyang/htmlpurifier", "v4.19.1", c85, url="http://x/a.zip")] + base_new[1:]))
+          and "üretim" in bad(lock([p("ezyang/htmlpurifier", "v5.0.0", "^8.4")] + base_new[1:])))
+    check("kilit denetimi reddeder: istenmeyen paketin değişmesi, istenenin değişmemesi, hedefin hâlâ desteklenmemesi, üst alan",
+          "İstenmeyen" in bad(lock(base_new[:2] + [p("psr/log", "3.0.2", ">=8.0")]))
+          and "yükseltmedi" in bad(lock([base_new[0], p("mpdf/mpdf", "v8.2.2", c84), base_new[2]]))
+          and "hâlâ desteklemiyor" in bad(lock([p("ezyang/htmlpurifier", "v4.18.0", c84 + " || ~8.4.0")] + base_new[1:]))
+          and "alanı değişti" in bad(new.replace('"minimum-stability": "stable"', '"minimum-stability": "dev"')))
+    check("bağımlılıklarıyla yükseltmede öteki paketin değişmesi kabul edilir (o da üretimi desteklemeli)",
+          bad(lock(base_new[:2] + [p("psr/log", "3.0.2", ">=8.0")]), with_deps=True) == "")
+
+    seen = {}
+
+    def runner(cmd, cwd=None, env=None, **kw):
+        seen.update(cmd=cmd, cwd=cwd, env=dict(env or {}), json=json.loads((Path(cwd) / "composer.json").read_text()),
+                    stdin=kw.get("stdin"))
+        (Path(cwd) / "composer.lock").write_text(new, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    saved_env = {k: os.environ.get(k) for k in ("CREW_COMPOSER_BIN", "AZURE_DEVOPS_PAT")}
+    comp = Path(tempfile.mkdtemp()) / "composer"
+    comp.write_text("#!/bin/sh\n")
+    os.environ["CREW_COMPOSER_BIN"], os.environ["AZURE_DEVOPS_PAT"] = str(comp), "gizli-pat"
+    real_enabled = ud.enabled
+    ud.enabled = lambda: True
+    try:
+        out = ud.run_composer(cj, old, names, "/opt/php@8.2/bin/php", runner=runner)
+        cmd = seen["cmd"]
+        check("composer: üretim PHP'siyle, eklenti / betik / kurulum kapalı, yalnız istenen paketler (`--` sonrası)",
+              out == new and cmd[0] == "/opt/php@8.2/bin/php" and str(comp) in cmd and "update" in cmd
+              and all(f in cmd for f in ("--no-install", "--no-scripts", "--no-plugins", "--no-interaction", "--ignore-platform-req=ext-*"))
+              and cmd[cmd.index("--") + 1:] == names and "--with-dependencies" not in cmd, str(cmd))
+        check("composer: özel depolar geçici composer.json'dan çıkarılır (kimlik / SSH taraması yok), gizli değerler ortama girmez",
+              "repositories" not in seen["json"] and seen["json"]["require"]["mpdf/mpdf"] == "^8.1"
+              and "gizli-pat" not in json.dumps(seen["env"]) and seen["env"].get("COMPOSER_HOME", "").startswith(str(Path(seen["cwd"]).parent))
+              and not Path(seen["cwd"]).exists())
+        fails = []
+        for args, rn in ((dict(names=["a/b; rm -rf"]), runner),
+                         (dict(names=names), lambda *a, **k: SimpleNamespace(returncode=2, stdout="", stderr="Your requirements could not be resolved"))):
+            try:
+                ud.run_composer(cj, old, args["names"], "/opt/php", runner=rn)
+                fails.append("")
+            except ud.DepError as e:
+                fails.append(str(e))
+        check("composer: bozuk paket adıyla hiç çalışmaz; çözüm üretemezse neden döner",
+              "Geçersiz paket adı" in fails[0] and "could not be resolved" in fails[1], str(fails))
+
+        az = Az()
+        res = ud.apply(az, "core", "8.2", "8.5", fetch=fetch, runner=runner, php_bin="/opt/php@8.2/bin/php", track_id=79150)
+        check("uygulama: tek taslak PR — dal sabit commit'ten, yalnız /composer.lock itilir, izleme işi bağlanır",
+              res["state"] == ud.PR_OPEN and res["pr"]["id"] == 4711 and [w[0] for w in az.writes] == ["branch", "push", "pr"]
+              and az.writes[0] == ("branch", "tempo/dep-php-core-8.5", "main", "base1")
+              and az.writes[1] == ("push", "tempo/dep-php-core-8.5", [("edit", "/composer.lock")], "base1")
+              and az.writes[2] == ("pr", "tempo/dep-php-core-8.5", "main", True, [79150]), str(az.writes))
+        check("uygulama: itilen kilit aslının content-hash'ini taşır; PR gövdesi paketleri, 'önce merge edilebilir'i ve build uyarısını söyler",
+              '"content-hash": "c0fcdd975b52e23503e40284fe1a2887"' in az.pushed and "v8.3.2" in az.pushed
+              and "| `mpdf/mpdf` | v8.2.2 | v8.3.2 | engel |" in az.body and "**önce** merge edilebilir" in az.body
+              and "Yeşil olmadan merge etmeyin" in az.body and "#79150" in az.body)
+        az2 = Az(pr={"id": 9, "status": "active", "url": "u"}, refs={"refs/heads/main": "base1", "refs/heads/tempo/dep-php-core-8.5": "zzz"})
+        r2 = ud.apply(az2, "core", "8.2", "8.5", fetch=fetch, runner=runner, php_bin="/p")
+        errs = []
+        for a, kw in ((Az(pr={"id": 9, "status": "abandoned"}, refs={"refs/heads/main": "base1", "refs/heads/tempo/dep-php-core-8.5": "z"}), {}),
+                      (Az(refs={"refs/heads/main": "base1", "refs/heads/tempo/dep-php-core-8.5": "baska"}), {}),
+                      (Az(), {"php_bin": ""})):
+            try:
+                ud.apply(a, "core", "8.2", "8.5", fetch=fetch, runner=runner, **({"php_bin": "/p"} | kw))
+                errs.append("")
+            except ud.DepError as e:
+                errs.append(str(e))
+            errs.append(len(a.writes))
+        check("uygulama: açık PR varsa yazmadan onu döner; reddedilmiş PR / yabancı commit'li dal / üretim PHP'si yoksa yazmaz",
+              r2["pr"]["id"] == 9 and az2.writes == [] and "reddedilmiş" in errs[0] and errs[1] == 0
+              and "dokunulmadı" in errs[2] and errs[3] == 0 and "kurulu değil" in errs[4] and errs[5] == 0, str(errs))
+        az3 = Az()
+        r3 = ud.apply(az3, "core", "8.2", "8.5", fetch=lambda n: major(n), runner=runner, php_bin="/p")
+        check("uygulama: uyumlu sürümü olmayan pakette PR açılmaz, neden döner",
+              r3["state"] == "yapılacak yok" and r3["pr"] is None and az3.writes == [] and len(r3["skipped"]) == 2)
+
+        # ── kart listesi ve otomatik tur ──
+        sc = {"label": "PHP", "target": "8.5", "status": {"blockers": bl, "deps": list(rows.values()), "next": {}}}
+        gs = [g for g in ut.gates(sc) if g["kind"] == "bagimlilik"]
+        check("engel listesi: bağımlılık satırı uyumlu sürümü ve 'Bağımlılık PR'ını aç' eylemini taşır (tek PR, 2 paket)",
+              gs[1]["title"] == "mpdf/mpdf v8.2.2" and "uyumlu sürüm: 8.3.2" in gs[1]["detail"]
+              and gs[1]["action"] == {"type": "dep_pr", "count": 2} and "yükseltme PR'ı açılabilir" in gs[1]["how"], str(gs))
+        gs2 = [g for g in ut.gates({**sc, "status": {**sc["status"], "deps": op}}) if g["kind"] == "bagimlilik"]
+        check("engel listesi: PR açıkken eylem yok, PR bağlantısı var", all("action" not in g and g["pr"]["id"] == 9 for g in gs2))
+        calls, notes = [], {"note": ""}
+
+        def fake_apply(client, repo, cur, to, track_id=None):
+            calls.append((repo, cur, to, track_id))
+            return {"state": ud.PR_OPEN, "pr": {"id": 4711, "url": "https://dev.azure.com/x/pr/4711"},
+                    "changed": [{"name": "mpdf/mpdf", "old": "v8.2.2", "new": "v8.3.2"}], "skipped": []}
+        tr = {"id": 79150, "repo": "core", "lang": "php", "to": "8.5"}
+        az4 = Az()
+        ut._auto_deps(az4, tr, {"current": "8.2", "deps": list(rows.values())}, notes, apply_fn=fake_apply)
+        ut._auto_deps(az4, tr, {"current": "8.2", "deps": op}, notes, apply_fn=fake_apply)
+        check("otomatik tur: yükseltilebilir paket varken PR bir kez açılır ve izleme işine yazılır; PR açıkken çağrılmaz",
+              calls == [("core", "8.2", "8.5", 79150)] and "#4711" in notes["note"] and "mpdf/mpdf v8.2.2→v8.3.2" in notes["note"]
+              and [w for w in az4.writes if w[0] == "comment" and w[1] == 79150 and "PR #4711" in w[2]], str((calls, notes)))
+
+        def boom_apply(*a, **k):
+            raise ud.DepError("composer çözüm üretemedi")
+        n2 = {"note": ""}
+        ut._auto_deps(Az(), tr, {"current": "8.2", "deps": list(rows.values())}, n2, apply_fn=boom_apply)
+        check("otomatik tur: bağımlılık adımının hatası dışarı çıkmaz, nota yazılır", "composer çözüm üretemedi" in n2["note"])
+    finally:
+        ud.enabled = real_enabled
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    from agile_sdlc_crew import pipeline_config as _pcd
+    srv = (Path(ut.__file__).parent.parent / "server.py").read_text(encoding="utf-8")
+    ui = (Path(ut.__file__).parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+    check("ayar kayıtlı (varsayılan açık), uç ve kart düğmesi var; durum hesabı planı taşır",
+          any(d["key"] == "CREW_TECHDEBT_UPGRADE_DEPS" and d["default"] is True for d in _pcd.SCHEMA)
+          and '@app.post("/api/techdebt/upgrade/deps")' in srv and "_ut.open_deps" in srv
+          and "function upgradeDeps(btn)" in ui and "a.type==='dep_pr'&&!depShown" in ui
+          and 'out["deps"] = _deps_plan(client, repo, lang, cur, tgt, out["blockers"])' in Path(ut.__file__).read_text(encoding="utf-8"))
+
+
 def test_scan_tree_and_tool_left():
     """core, 2026-11-03: işler açılırken paylaşımlı klon 4,5 ay eski bir dalda duruyordu ve tarama çalışma
     ağacını okudu → 5 dosya hiç işe girmedi. Ayrıca aracın bilerek bıraktığı 32 constructor promotion yeri
@@ -16908,7 +17153,7 @@ def main():
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
               test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate,
-              test_tool_fix_production_lint, test_upgrade_gates_list):
+              test_tool_fix_production_lint, test_upgrade_gates_list, test_upgrade_dep_bump):
         try:
             t()
         except Exception as e:

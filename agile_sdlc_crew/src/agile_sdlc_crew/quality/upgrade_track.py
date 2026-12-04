@@ -528,7 +528,7 @@ def _status(client, repo, lang, *, to, deps, scan, wait_h, kw, image_state_fn=No
     cur, tgt = sc.get("current"), sc.get("target")
     out = {"repo": repo, "lang": lang, "stage": "hazırlık", "current": cur, "target": tgt,
            "blocking": int(sc.get("blocking") or 0), "blockers": list(sc.get("blockers") or []), "open_tasks": [],
-           "ci_pins": sc.get("ci_pins"), "images": [], "prs": {"ci": None, "devops": [], "code": None}, "evidence": None,
+           "ci_pins": sc.get("ci_pins"), "images": [], "deps": [], "prs": {"ci": None, "devops": [], "code": None}, "evidence": None,
            "next": {"step": None, "ready": False, "reason": "", "sites": [], "manual": [], "test_note": "",
                     "handed_off": None, "blocked_by_evidence": False}}
 
@@ -596,6 +596,7 @@ def _status(client, repo, lang, *, to, deps, scan, wait_h, kw, image_state_fn=No
     code = [s for s in sites if s.get("where") == "code"]
     dv_blocked = [s for s in dv if s.get("blocked")]
     out["images"] = _images(client, lang, dv_blocked, image_state_fn)
+    out["deps"] = _deps_plan(client, repo, lang, cur, tgt, out["blockers"])
     ci_blocked = [s for s in ci if s.get("blocked")]
     out["open_tasks"] = open_tasks(client, repo, lang)
     not_pre = [r for k in ("auto", "infra", "human") for r in sc.get(k) or [] if r.get("pre_fixable") is False]
@@ -803,12 +804,21 @@ def gates(sc: dict, st: dict | None = None) -> list[dict]:
                 "İnsan bekliyor — iş kapanınca kalkar" if t.get("needs_human") else "İş kapanınca kalkar",
                 wi=int(t.get("id") or 0))
     # 3) Bağımlılıklar: başlıkta paket + kurulu sürüm; uzun sürüm kısıtı `more`'da (kart ayrıntıda gösterir)
+    dep_plan = {str(d.get("name")): d for d in st.get("deps") or [] if isinstance(d, dict)}
+    n_ok = sum(1 for d in dep_plan.values() if d.get("state") == "yükseltilebilir")
     for b in st.get("blockers") or sc.get("blockers") or []:
         det = str(b.get("detail") or "")
         m = re.match(r"^\S+\s+(v?\d[\w.\-]*)\s*:", det)
         name = str(b.get("name") or b.get("kind") or "bağımlılık") + (f" {m.group(1)}" if m else "")
-        add("bagimlilik", "Bağımlılık", name, f"{label} {tgt} sürümünü desteklemiyor".strip(),
-            f"{tgt} sürümünü destekleyen bir sürüme yükseltilmeli", more=str(b.get("constraint") or det))
+        d = dep_plan.get(str(b.get("name") or ""))
+        detail = f"{label} {tgt} sürümünü desteklemiyor".strip()
+        if d and d.get("candidate"):
+            detail += f" · uyumlu sürüm: {d['candidate']}"
+        # Otomatik yükseltme (upgrade_deps): uyumlu sürüm varsa TEK PR hepsini yükseltir; eylem her uygun satırda
+        add("bagimlilik", "Bağımlılık", name, detail,
+            (d.get("reason") if d and d.get("reason") else f"{tgt} sürümünü destekleyen bir sürüme yükseltilmeli"),
+            more=str(b.get("constraint") or det), pr=d.get("pr") if d and isinstance(d.get("pr"), dict) else None,
+            action={"type": "dep_pr", "count": n_ok} if d and d.get("state") == "yükseltilebilir" else None)
     # 4) Yayınlanmamış taban imajlar (durum zaten hesaplı); imaj listesi yoksa engelli üretim satırları
     imgs = st.get("images") or []
     for im in imgs:
@@ -1201,6 +1211,84 @@ def _auto_images_run(client, tr: dict, st: dict, sc: dict, res: dict, *, image_o
         log.info(f"⬆️ upgrade oto: #{tid} ({lang}:{repo}) {im['dir']} şablon PR'ı: {r.get('state')} {pr.get('id')}")
 
 
+def _deps_plan(client, repo: str, lang: str, cur, tgt, blockers: list) -> list[dict]:
+    """Engel bağımlılıklarının otomatik yükseltme planı (upgrade_deps.plan); kapalıysa / PHP değilse / hata → []."""
+    from agile_sdlc_crew.quality import upgrade_deps as ud
+    if lang != "php" or not blockers or not cur or not tgt:
+        return []
+    try:
+        return ud.plan(client, repo, str(cur), str(tgt), blockers) if ud.enabled() else []
+    except Exception as e:  # noqa: BLE001 — plan durumu düşürmez
+        log.warning(f"⚠️ upgrade: bağımlılık planı kurulamadı ({repo}): {str(e)[:200]}")
+        return []
+
+
+def open_deps(client, repo: str, lang: str, *, to: str | None = None, deps=None, apply_fn=None, **kw) -> dict:
+    """Karttaki "Bağımlılık PR'ını aç": taze taramadan şimdiki / hedef sürümü alır, upgrade_deps.apply'ı çağırır
+    (o da her şeyi hedef dalın commit'inden yeniden hesaplar) ve izleme Task'ı varsa PR bağlantısını yorumlar."""
+    from agile_sdlc_crew.quality import upgrade_deps as ud
+    if to and not re.fullmatch(r"\d+\.\d+", str(to)):
+        raise ValueError("Geçersiz hedef sürüm (örn. 8.5)")
+    _check(repo, lang)
+    if lang != "php":
+        raise ValueError("Bağımlılık yükseltme yalnız PHP (composer) için var.")
+    sc = _fresh_scan(client, repo, lang, to, deps or pm.default_deps(), kw)
+    repo = sc.get("repo") or repo
+    cur, tgt = str(sc.get("current") or ""), str(to or sc.get("target") or "")
+    tr = find_open(client, lang, repo)
+    res = (apply_fn or ud.apply)(client, repo, cur, tgt, track_id=int(tr["id"]) if tr else None)
+    pr = res.get("pr") or {}
+    if tr and res.get("changed") and pr.get("id"):
+        try:
+            _comment_dep_pr(client, int(tr["id"]), res)
+        except Exception as e:  # noqa: BLE001
+            log.info(f"  bağımlılık PR'ı izleme işine yazılamadı: {e}")
+    return res
+
+
+def _comment_dep_pr(client, track_id: int, res: dict) -> None:
+    pr = res.get("pr") or {}
+    rows = "".join(f"<li><code>{html.escape(str(c['name']))}</code> {html.escape(str(c['old']))} → "
+                   f"{html.escape(str(c['new']))}</li>" for c in res.get("changed") or [])
+    url = str(pr.get("url") or "")
+    link = (f'<a href="{html.escape(url)}">PR #{html.escape(str(pr.get("id")))}</a>' if url.startswith("https://")
+            else f"PR #{html.escape(str(pr.get('id')))}")
+    client.add_comment(track_id, f"<p><b>Bağımlılık yükseltme PR'ı açıldı</b> (taslak): {link}</p><ul>{rows}</ul>"
+                                 "<p>Yeni sürümler şimdiki ve hedef sürümü birlikte destekler; PR build'i yeşilse taban "
+                                 "imajdan önce merge edilebilir.</p><p><small><i>Tempo — sürüm yükseltme</i></small></p>")
+
+
+def _auto_deps(client, tr: dict, st: dict, res: dict, *, apply_fn=None, now=None) -> None:
+    """Otomatik tur: yükseltilebilir engel bağımlılığı varsa PR bir kez açılır. İdempotentlik PR'ın kendisi (sabit
+    dal): açık / reddedilmiş PR'da plan `yükseltilebilir` demez, biz de çağırmayız. Hiçbir hata dışarı çıkmaz."""
+    from datetime import datetime, timezone
+    from agile_sdlc_crew.quality import upgrade_deps as ud
+    from agile_sdlc_crew.quality.render import mask_secrets
+    try:
+        if tr.get("lang") != "php" or not ud.enabled():
+            return
+        if not any(d.get("state") == ud.OK for d in st.get("deps") or []):
+            return
+        repo, to, tid = tr["repo"], tr["to"], int(tr["id"])
+        r = (apply_fn or ud.apply)(client, repo, str(st.get("current") or ""), str(to), track_id=tid)
+        pr = r.get("pr") or {}
+        if r.get("changed") and pr.get("id"):
+            _note(res, f"bağımlılık PR'ı #{pr.get('id')} açıldı ("
+                       + ", ".join(f"{c['name']} {c['old']}→{c['new']}" for c in r["changed"]) + ")")
+            try:
+                _comment_dep_pr(client, tid, r)
+            except Exception as e:  # noqa: BLE001
+                log.info(f"  bağımlılık PR'ı izleme işine yazılamadı: {e}")
+    except Exception as e:  # noqa: BLE001
+        msg = f"Bağımlılık yükseltme adımı hata verdi: {mask_secrets(str(e) or type(e).__name__)[:300]}"
+        log.warning(f"⚠️ upgrade oto: #{tr.get('id')} {msg}")
+        _note(res, msg)
+        try:
+            _error_comment(client, int(tr["id"]), msg, now or datetime.now(timezone.utc))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class ImageStateError(ValueError):
     """Şablon PR'ı açılamaz: dizin imaj gereksinimleri arasında yok (404) ya da durum `yok` değil (409)."""
     def __init__(self, msg: str, code: int = 409):
@@ -1257,6 +1345,7 @@ def _advance_one(client, tr: dict, res: dict, *, team: str, deps, create_job, op
     # Şablon PR'ı hazırlığın / devrin bitmesini beklemez (imajın yayını süre alır): önce, ve yalıtılmış — bir adımın
     # hatası ötekini atlatmaz.
     _auto_images(client, tr, st, sc, res, image_open_fn=image_open_fn, now=now)
+    _auto_deps(client, tr, st, res, now=now)   # uyumlu sürümü olan engel bağımlılıkları: tek PR, yalıtılmış
     if nx.get("handed_off"):
         # Adım DevOps'a devredildi: sürüm adımı yazılmaz / kuyruğa girmez (neden kartta görünüyor).
         _note(res, f"Sıradaki adım DevOps isteğinde (#{nx['handed_off']}) — bekleniyor")
