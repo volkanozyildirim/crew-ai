@@ -1909,10 +1909,10 @@ function renderOvStuck(){
 // CREW_QUALITY_INTAKE aciksa gorunur; secim, SP ve dedup kurallari sunucuda.
 // İnsan işi (needs-human): Task açılır ama pipeline kuyruğuna ALINMAZ. Çıplak
 // "insan" etiketi anlaşılmıyordu; sebep üzerine gelince görünür.
-function humanChip(reason){
+function humanChip(reason,compact){
   const tip='İnsan işi: Task açılır, pipeline kuyruğuna alınmaz.'+(reason?' Sebep: '+reason:'');
-  return `<span class="chip human" title="${esc(tip)}">İnsan işi · kuyruğa alınmaz</span>`
-    +(reason?`<div style="font-size:11px;color:var(--text-dim);margin-top:2px">${esc(reason)}</div>`:'');
+  return `<span class="chip human" title="${esc(tip)}">${compact?'İnsan işi':'İnsan işi · kuyruğa alınmaz'}</span>`
+    +(reason&&!compact?`<div style="font-size:11px;color:var(--text-dim);margin-top:2px">${esc(reason)}</div>`:'');
 }
 async function loadQuality(){
   const card=document.getElementById('ovQualityCard');if(!card)return;
@@ -2179,14 +2179,15 @@ function renderModern(){
     :(fr.skipped&&!fr.recent?` · <span style="color:var(--warning)" title="${esc(fr.skipped)}">klon güncellenemedi — sonuçlar eski olabilir</span>`
       :(fr.note?` · <span title="${esc(fr.note)}">${esc(fr.source||'origin')} ucundan tarandı</span>`:''));
   const isUp=_tdm.mode==='up'&&!!r.selectable;
-  document.getElementById('tdmAdoption').innerHTML=isUp?`${r.files} dosyada bulgu${r.cached?' · önbellek':''}`+frNote:((r.lang&&r.lang!=='php')
+  document.getElementById('tdmAdoption').innerHTML=isUp?`${r.files} dosya tarandı${r.cached?' · önbellek':''}`+frNote:((r.lang&&r.lang!=='php')
     ?`${r.files} dosyada bulgu · hedef ${esc(r.label||'')} ${esc(r.version||'?')} (${esc(r.version_source||'')})`+(r.tool_fix?` · otomatik işleri <b>araç uygular</b> (${r.lang==='go'?'Go modernize':'ruff'}), LLM yalnız inceler`:' · otomatik işleri pipeline developer\'ı uygular')
     :`${r.files} dosya · hedef PHP ${esc(r.version||'?')}${r.cached?' · önbellek':''} · <b>benimseme:</b> enum ${ad.enum||0} · readonly ${ad.readonly||0} · match ${ad.match||0} · ?-&gt; ${ad.nullsafe||0} · attribute ${ad.attribute||0}${pct!==null?` · tipli property %${pct}`:''} · strict_types ${ad.strict_types_files||0} dosya${r.rector?' · mekanik kuralları <b>Rector uygular</b>, LLM yalnız inceler':''}`)+frNote;
   const rules=Object.entries(r.rules||{}).sort((a,b)=>b[1].count-a[1].count);
   const chips=rules.map(([k,v])=>`<span class="chip dim" title="${esc(v.title)}">${esc(v.title.split(' → ')[0].slice(0,34))} <b>${v.count}</b></span>`).join(' ');
   const sk=Object.entries(r.skipped_counts||{}).map(([k,v])=>`${esc(k)}: ${v}`).join(' · ');
   // Aynı öneri (kural) tek satır: dosya paketleri (her biri ayrı Task) satırın içinde listelenir.
-  const statusChip=(t,human)=>human?humanChip(t.human_reason):(t.recurring_of?`<span class="chip dim">tekrar · önceki #${t.recurring_of}</span>`:(t.tool||(_tdm.scan&&_tdm.scan.tool_fix)?'<span class="chip dim" title="İş olarak açılınca dilin aracı düzeltir, doğrulayıcı çalışır, PR açılır, LLM yalnız inceler">Araç uygular</span>':'<span class="chip dim" title="İş olarak açılınca pipeline kuyruğuna alınır">Kuyruğa alınır</span>'));
+  // Yükseltme görünümünde satır sade: neden metni Durum hücresine yazılmaz (rozetin ipucunda ve işin ayrıntısında durur)
+  const statusChip=(t,human)=>human?humanChip(t.human_reason,!!t.breaks):(t.recurring_of?`<span class="chip dim">tekrar · önceki #${t.recurring_of}</span>`:(t.tool||(_tdm.scan&&_tdm.scan.tool_fix)?'<span class="chip dim" title="İş olarak açılınca dilin aracı düzeltir, doğrulayıcı çalışır, PR açılır, LLM yalnız inceler">Araç uygular</span>':'<span class="chip dim" title="İş olarak açılınca pipeline kuyruğuna alınır">Kuyruğa alınır</span>'));
   const unitRow=(t,human)=>{
     const loc=(t.locations||[]).map(l=>`<li><code>${esc(l.file)}:${l.line}</code>${l.text?` — <code>${esc(l.text)}</code>`:''}</li>`).join('');
     const where=t.module?`${esc(t.module)} · ${t.files.length} dosya`:(t.files.length===1?esc(t.files[0]):`${esc(t.files[0])} +${t.files.length-1}`);
@@ -2212,7 +2213,7 @@ function renderModern(){
         <div style="font-size:12px;color:var(--text);margin-top:6px"><b>İşler (${items.length}):</b> <span style="color:var(--text-dim)">her biri ayrı Task; tek tek de seçilebilir</span><ul style="margin:2px 0 4px 0;padding:0">${items.map(x=>unitRow(x,human)).join('')}</ul></div>
       </details></td>
       <td>${files} dosya · ${items.length} iş</td><td class="num">${total}</td><td class="num">${sp}</td>
-      <td>${_tdmKindChip(t.kind)} ${statusChip(t,human)}${items.some(x=>x.critical)?` <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="${esc((items.find(x=>x.critical)||{}).critical||'')}">imaj yükseltilmeden merge edilmez</span>`:''}${items.some(x=>x.blocking)?' <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="Bu bulgu çözülmeden sürüm adımı açılmaz">engelleyen</span>':''}${t.breaks?` <span class="chip dim">${esc(({error:'Kırılır',behavior:'Davranış değişir',deprecation:'Kullanımdan kalkar'})[t.breaks]||String(t.breaks))}</span>`:''}</td></tr>`;
+      <td>${t.breaks?'':_tdmKindChip(t.kind)+' '}${statusChip(t,human)}${items.some(x=>x.critical)?` <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="${esc((items.find(x=>x.critical)||{}).critical||'')}">imaj yükseltilmeden merge edilmez</span>`:''}${items.some(x=>x.blocking)?' <span class="chip" style="background:var(--human-soft);color:var(--danger)" title="Bu bulgu çözülmeden sürüm adımı açılmaz">engelleyen</span>':''}${t.breaks?` <span class="chip dim">${esc(({error:'Kırılır',behavior:'Davranış değişir',deprecation:'Kullanımdan kalkar'})[t.breaks]||String(t.breaks))}</span>`:''}</td></tr>`;
   };
   const tbl=(list,human)=>{
     const by=new Map();
@@ -2223,7 +2224,8 @@ function renderModern(){
   const sec=(title,sub)=>`<div style="font-size:12px;font-weight:700;margin:12px 0 4px">${title} <span style="font-weight:400;color:var(--text-dim)">${sub}</span></div>`;
   const auto=r.auto||[],infra=r.infra||[],hum=r.human||[];
   const errs=(r.errors||[]).length?`<div style="color:var(--warning);margin-top:4px">${(r.errors||[]).length} dosya taranamadı — liste eksik olabilir (${esc((r.errors||[]).slice(0,3).join('; '))})</div>`:'';
-  box.innerHTML=`<div style="font-size:12px;padding:6px 0">${chips||'<span style="color:var(--text-dim)">Öneri yok.</span>'}${sk?`<div style="color:var(--text-dim);margin-top:4px">atlanan — ${sk}</div>`:''}${errs}</div>`
+  // Yükseltme görünümünde kural rozetleri çizilmez: aynı bilgi hemen altındaki tablolarda ve engel listesinde var
+  box.innerHTML=`<div style="font-size:12px;padding:6px 0">${isUp?'':(chips||'<span style="color:var(--text-dim)">Öneri yok.</span>')}${sk?`<div style="color:var(--text-dim);margin-top:4px">atlanan — ${sk}</div>`:''}${errs}</div>`
     +(r.message?`<div class="board-empty" style="padding:8px 0">${esc(r.message)}</div>`:'')
     +(auto.length?sec('Otomatik işler',r.tool_fix?'— yalnız kod düzenlemesiyle çözülür; Task açılır, düzeltmeyi araç uygular, LLM inceler':'— yalnız kod düzenlemesiyle çözülür; Task açılır ve pipeline kuyruğuna alınır'):'')+(auto.length?tbl(auto,false):'')
     +(infra.length?sec('Altyapı (DevOps) gerektiren işler','— kod dışı ön koşul var (ör. PHP eklentisi); Task needs-human açılır, DevOps takımına ayrı iş açılır')+tbl(infra,true):'')
@@ -2473,10 +2475,34 @@ function renderUpgrade(){
     +(r.up_to_date?' <span class="chip dim">güncel</span>':'')
     +(r.cache&&r.cache.at?` <span class="chip dim" title="Tarama önbellekten; süresi dolunca kendiliğinden yenilenir. 'Yeniden tara' önbelleği atlar.">${r.cache.state==='yenileniyor'?'önbellek '+esc(String(r.cache.at).replace('T',' ').slice(0,16))+' · yenileniyor…':'tarama '+esc(String(r.cache.at).replace('T',' ').slice(0,16))}</span>`:'')+'</div>'
     +_upStatusHtml(r,it)
-    +`<div style="padding:2px 0">Kırılır <b>${c.error||0}</b> · Davranış değişir <b>${c.behavior||0}</b> · Kullanımdan kalkar <b>${c.deprecation||0}</b>`
-    +(r.blocking?` · <span style="color:var(--danger)">${r.blocking} engelleyen iş</span>`:'')+` · ${probeTxt}</div>`
-    +(bl?`<div style="padding:2px 0"><b>Engeller:</b> ${bl}</div>`:'')
-    +(sites?`<details style="padding:2px 0"><summary style="cursor:pointer"><b>Sürüm yerleri</b> (${(r.sites||[]).length})</summary><ul style="margin:2px 0 4px 18px">${sites}</ul></details>`:'');
+    // Geçişi engelleyenler artık TEK listede (_upGatesHtml). Sayımlar, hedef araç ve sürüm satırları ikincil
+    // bilgidir: kapalı bir "Ayrıntı" altında durur. Eski önbellek kaydında `gates` yoksa eski "Engeller" satırı çizilir.
+    +(!Array.isArray(r.gates)&&bl?`<div style="padding:2px 0"><b>Engeller:</b> ${bl}</div>`:'')
+    +`<details style="padding:6px 0 2px"><summary style="cursor:pointer;color:var(--text-dim)">Ayrıntı — bulgu sayıları, hedef araç${sites?`, sürüm satırları (${(r.sites||[]).length})`:''}</summary>`
+    +`<div style="padding:8px 0 2px;line-height:1.7">Kırılır <b>${c.error||0}</b> · Davranış değişir <b>${c.behavior||0}</b> · Kullanımdan kalkar <b>${c.deprecation||0}</b><br>${probeTxt}</div>`
+    +(sites?`<div style="padding:6px 0 2px"><b>Sürüm satırları</b></div><ul style="margin:2px 0 4px 18px;line-height:1.7">${sites}</ul>`:'')
+    +'</details>';
+}
+// Geçişi engelleyen her şey tek listede. Liste sunucudan gelir (`gates`: upgrade_track.gates); UI yalnız çizer.
+// Her madde üç sütun: tür · ne (başlık + ayrıntı) · ne yapılmalı. Metinler güvenilmez girdidir → escHtml.
+function _upGatesHtml(r){
+  const gs=r.gates;
+  if(!Array.isArray(gs))return null;   // eski önbellek kaydı: çağıran eski çizime düşer
+  const box='margin:10px 0 8px;border:1px solid var(--border);border-radius:10px;overflow:hidden;font-size:13px;line-height:1.5';
+  if(!gs.length)return r.up_to_date?'':`<div style="${box};padding:12px 16px;color:var(--accent)">Geçişi engelleyen bir şey yok.</div>`;
+  const rows=gs.map(g=>{
+    const pr=g.pr&&g.pr.id?` · ${_upLink(g.pr.url,'PR #'+g.pr.id)}`:'';
+    const wi=g.wi&&typeof wiLink==='function'?` · ${wiLink(g.wi)}`:'';
+    const link=g.url?` · ${_upLink(g.url,'build')}`:'';
+    const more=g.more?`<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--text-dim)">sürüm kısıtı</summary><div style="color:var(--text-dim);word-break:break-word;margin-top:2px">${escHtml(String(g.more))}</div></details>`:'';
+    const a=g.action||{};
+    const btn=(a.type==='image_pr'&&a.dir)?`<div style="margin-top:8px"><button class="sm-btn small tdmUpImg" data-dir="${escHtml(String(a.dir))}" data-regions="${escHtml((a.regions||[]).join(', '))}" data-repo="${escHtml(String(a.repo||''))}" data-project="${escHtml(String(a.project||''))}" data-branch="${escHtml(String(a.branch||''))}" data-source="${escHtml(String(a.source||''))}" onclick="upgradeImage(this)">Şablon PR'ı aç</button></div>`:'';
+    return `<div style="display:grid;grid-template-columns:120px minmax(0,1.1fr) minmax(0,1fr);gap:20px;padding:13px 16px;border-top:1px solid var(--border);align-items:start">
+      <div style="color:var(--text-dim)">${escHtml(String(g.label||''))}</div>
+      <div><div style="font-weight:600;word-break:break-word">${escHtml(String(g.title||''))}</div>${(g.detail||wi||pr||link)?`<div style="color:var(--text-dim);margin-top:3px">${escHtml(String(g.detail||''))}${wi}${pr}${link}</div>`:''}${more}</div>
+      <div>${escHtml(String(g.how||''))}${btn}</div></div>`;
+  }).join('');
+  return `<div style="${box}"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 16px;background:var(--bg)"><b>Geçişi engelleyenler</b><span class="chip" style="background:var(--human-soft);color:var(--danger)">${gs.length}</span><span style="color:var(--text-dim)">hepsi kalkınca sürüm adımı açılır</span></div>${rows}</div>`;
 }
 // ── Aşama şeridi ve sürüm adımı düğmeleri: yalnız sunucunun döndürdüğü `status` gösterilir, UI hiçbir şey hesaplamaz ──
 const _UP_STAGES=['Hazırlık','Hazır','Test hattı','Üretim'];
@@ -2534,9 +2560,13 @@ function _upStatusHtml(r,it){
     h+=`<div style="padding:2px 0;color:var(--danger)">Durum hesaplanamadı: ${escHtml(String(st.error))}</div>`;
   }else if(st){
     h+=_upStripHtml(String(st.stage||''));
-    h+=_upImagesHtml(st.images);
+    const gatesHtml=_upGatesHtml(r);
     const nx=st.next||{};
-    if(nx.reason)h+=`<div style="padding:2px 0">${escHtml(String(nx.reason))}</div>`;
+    if(gatesHtml!==null)h+=gatesHtml;   // taban imaj, bağımlılık, bulgu ve bekleme nedeni listenin içinde
+    else{
+      h+=_upImagesHtml(st.images);
+      if(nx.reason)h+=`<div style="padding:2px 0">${escHtml(String(nx.reason))}</div>`;
+    }
     if(nx.test_note)h+=`<div style="padding:2px 0;color:var(--warning)">${escHtml(String(nx.test_note))}</div>`;
     if(nx.handed_off)h+=`<div style="padding:2px 0">DevOps isteği ${typeof wiLink==='function'?wiLink(nx.handed_off):'#'+escHtml(String(nx.handed_off))}</div>`;
     const ev=st.evidence;

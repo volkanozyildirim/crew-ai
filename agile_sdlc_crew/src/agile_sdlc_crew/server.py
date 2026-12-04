@@ -2386,6 +2386,15 @@ def _upgrade_scan_build(repo: str, lang: str, to: str | None, team: str, *, forc
     from agile_sdlc_crew.quality import upgrade as _up
     from agile_sdlc_crew.quality import upgrade_track as _ut
     client = AzureDevOpsClient()
+
+    def with_gates(d: dict) -> dict:
+        # Geçişi engelleyen her şey TEK listede (kart yalnız çizer); derleme hatası taramayı düşürmez.
+        try:
+            d["gates"] = _ut.gates(d)
+        except Exception as e:  # noqa: BLE001
+            pipeline_log.warning(f"upgrade: engel listesi derlenemedi ({repo}): {e}")
+            d["gates"] = None
+        return d
     try:
         res = _up.scan(client, repo, lang, to=to, team=team, force=force)
     except ValueError:
@@ -2393,16 +2402,16 @@ def _upgrade_scan_build(repo: str, lang: str, to: str | None, team: str, *, forc
         view = _ut.watch_view(client, repo, lang, to=to)
         if view is None:
             raise
-        return view
+        return with_gates(view)
     if res.get("up_to_date"):
         view = _ut.watch_view(client, res.get("repo") or repo, lang, to=to)
         if view is not None:
-            return view
+            return with_gates(view)
     try:
         res["status"] = _ut.status(client, res.get("repo") or repo, lang, to=to, scan=res)
     except Exception as e:  # noqa: BLE001 — tarama sonucu durumsuz da gösterilir
         res["status"] = {"error": str(e)[:500]}
-    return res
+    return with_gates(res)
 
 
 def _upgrade_cache_drop(lang: str, repo: str) -> None:
