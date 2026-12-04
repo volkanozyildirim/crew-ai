@@ -72,6 +72,9 @@ for _k in [k for k in os.environ if k.startswith(("CREW_TECHDEBT", "CREW_UPGRADE
 # davranışı sınayan test (`test_upsec_cache_and_auto`) bunları kendisi açar; önbellek hiçbir zaman gerçek dizine yazmaz.
 os.environ["CREW_TECHDEBT_UPGRADE_CACHE"] = "0"
 os.environ["CREW_TECHDEBT_UPGRADE_AUTO_ON_START"] = "0"
+# Sürüm ikililerinin kendiliğinden bulunması (Homebrew yolları) testlerde kapalı: sonuç bu makinede hangi
+# PHP / Python sürümünün kurulu olduğuna bağlı olmamalı. Sınayan test sahte bir kök dizinle kendisi açar.
+os.environ["CREW_UPGRADE_BIN_DISCOVERY"] = "0"
 import tempfile as _tempfile  # noqa: E402
 from agile_sdlc_crew.quality import upgrade_cache as _upgrade_cache  # noqa: E402
 _upgrade_cache.CACHE_DIR = Path(_tempfile.mkdtemp(prefix="upcache-"))
@@ -16490,6 +16493,51 @@ def test_tool_fix_production_lint():
           modern_fix._production_drops(Path("/x"), "php", "8.2", ["app/A.php"], probe=boom) == {}
           and modern_fix._production_drops(Path("/x"), "go", "1.24", ["a.go"], probe=boom) == {}
           and modern_fix._production_drops(Path("/x"), "php", "8.2", [], probe=boom) == {})
+    # ── sürüm ikilileri ayar gerektirmeden bulunur; yanlış env kaydı sessiz kalmaz ──
+    # 2026-12-03: .env `php@8.5` gösteriyordu, o sürüm kurulu değildi → 8.5 hedef denetimi sessizce kapalıydı.
+    from agile_sdlc_crew.quality import upgrade
+    import re as _re
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        for name, rel in (("php@8.2", "bin/php"), ("php@8.5", "bin/php"), ("php", "bin/php"), ("php@x", "bin/php"),
+                          ("python@3.13", "bin/python3.13"), ("php@8.3", "bin/other")):
+            f = base / name / rel
+            f.parent.mkdir(parents=True)
+            f.write_text("#!/bin/sh\n")
+            f.chmod(0o755)
+        (base / "php@8.4" / "bin").mkdir(parents=True)
+        (base / "php@8.4" / "bin" / "php").write_text("x")          # çalıştırılabilir değil
+        envphp = base / "custom" / "php8.2-custom"
+        envphp.parent.mkdir()
+        envphp.write_text("#!/bin/sh\n")
+        envphp.chmod(0o755)
+        saved_d, saved_env = upgrade._DISCOVER, {k: os.environ.get(k) for k in ("CREW_UPGRADE_BIN_DISCOVERY", "CREW_UPGRADE_PHP_BINS")}
+        upgrade._DISCOVER = {"php": ((str(base), "/yok/boyle/dizin"), _re.compile(r"^php@(\d+\.\d+)$"), "bin/php"),
+                             "python3": ((str(base),), _re.compile(r"^python@(\d+\.\d+)$"), "bin/python{ver}")}
+        try:
+            os.environ["CREW_UPGRADE_BIN_DISCOVERY"] = "1"
+            os.environ.pop("CREW_UPGRADE_PHP_BINS", None)
+            found = upgrade.tool_bins("CREW_UPGRADE_PHP_BINS", "php")
+            check("kurulu sürümler ayar olmadan bulunur: yalnız php@N.N dizini, çalıştırılabilir bin/php",
+                  found == {"8.2": str(base / "php@8.2/bin/php"), "8.5": str(base / "php@8.5/bin/php")}, str(found))
+            check("python da aynı kuralla (python@3.13 → bin/python3.13)",
+                  upgrade.tool_bins("CREW_UPGRADE_PYTHON_BINS", "python3") == {"3.13": str(base / "python@3.13/bin/python3.13")})
+            os.environ["CREW_UPGRADE_PHP_BINS"] = f"8.2={envphp},8.6=/yok/php@8.6/bin/php"
+            upgrade._WARNED_BINS.clear()
+            both = upgrade.tool_bins("CREW_UPGRADE_PHP_BINS", "php")
+            check("env'deki kayıt bulunanın önüne geçer; olmayan yolu gösteren kayıt yok sayılır ve UYARI verir",
+                  both == {"8.2": str(envphp), "8.5": str(base / "php@8.5/bin/php")}
+                  and ("CREW_UPGRADE_PHP_BINS", "8.6", "/yok/php@8.6/bin/php") in upgrade._WARNED_BINS, str(both))
+            os.environ["CREW_UPGRADE_BIN_DISCOVERY"] = "0"
+            check("kapatılabilir: CREW_UPGRADE_BIN_DISCOVERY=0 → yalnız env",
+                  upgrade.tool_bins("CREW_UPGRADE_PHP_BINS", "php") == {"8.2": str(envphp)})
+        finally:
+            upgrade._DISCOVER = saved_d
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     full = Path(modern_fix.__file__).read_text(encoding="utf-8")
     check("araç düzeltmesi: ilk doğrulamada ve inceleme düzeltmesinden sonra üretim sürümüyle denetler",
           "prod_bad = _production_drops(root, lang, version, changed)" in full

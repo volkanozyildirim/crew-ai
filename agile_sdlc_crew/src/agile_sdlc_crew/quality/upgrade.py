@@ -166,7 +166,7 @@ def tool_bins(env_name: str, prefix: str) -> dict[str, str]:
     """`8.4=/yol/php,8.5=/yol/php8.5` → {sürüm: yol}. Yalnız env'den okunur (panelden yazılamaz; sunucuda
     kimlik doğrulama yok — php_modern._safe_bin ile aynı karar). Sürüm `N.N`, yol mutlak ve var olan bir
     dosya, dosya adı `prefix` ile başlamalı; aksi atılır."""
-    out: dict[str, str] = {}
+    out: dict[str, str] = dict(_discovered_bins(prefix))   # env'deki kayıt bulunanın önüne geçer
     for part in (os.environ.get(env_name) or "").split(","):
         ver, sep, path = part.strip().partition("=")
         ver, path = ver.strip(), path.strip()
@@ -175,7 +175,53 @@ def tool_bins(env_name: str, prefix: str) -> dict[str, str]:
         p = Path(path)
         if p.is_absolute() and p.is_file() and p.name.startswith(prefix):
             out[ver] = path
+        else:
+            # Sessiz kalırsa denetim kendiliğinden kapanır: env `php@8.5` gösteriyordu, o sürüm kurulu değildi,
+            # 8.5 hedef denetimi haftalarca "yalnız katalog"a düştü ve kimse fark etmedi (2026-12-03).
+            _warn_bad_bin(env_name, ver, path)
     return out
+
+
+# Sürüm → ikili, ayar gerektirmeden: paket yöneticisinin SABİT kurulum yolları. Yol istekten / panelden /
+# repodan gelmez — yalnız dizin adındaki sürüm okunur (`php@8.2` → 8.2), bu yüzden env-only kararını
+# delmez (o karar "dashboard'dan yazılabilen yol = keyfi çalıştırma" içindi). Böylece kurulu bir sürüm
+# .env'e yazılmayı beklemez; yazılmışsa env kazanır. `CREW_UPGRADE_BIN_DISCOVERY=0` kapatır (testler kapalı
+# koşar: sonuç makinede ne kurulu olduğuna bağlı olmamalı).
+_DISCOVER = {
+    "php": (("/opt/homebrew/opt", "/usr/local/opt"), re.compile(r"^php@(\d+\.\d+)$"), "bin/php"),
+    "python3": (("/opt/homebrew/opt", "/usr/local/opt"), re.compile(r"^python@(\d+\.\d+)$"), "bin/python{ver}"),
+}
+_WARNED_BINS: set[tuple] = set()
+
+
+def _discovered_bins(prefix: str) -> dict[str, str]:
+    if (os.environ.get("CREW_UPGRADE_BIN_DISCOVERY") or "1").strip().lower() in ("0", "false", "off", "no"):
+        return {}
+    spec = _DISCOVER.get(prefix)
+    if not spec:
+        return {}
+    bases, name_re, rel = spec
+    out: dict[str, str] = {}
+    for base in bases:
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            m = name_re.match(name)
+            if not m or m.group(1) in out:
+                continue
+            p = Path(base) / name / rel.format(ver=m.group(1))
+            if p.is_file() and os.access(p, os.X_OK) and p.name.startswith(prefix):
+                out[m.group(1)] = str(p)
+    return out
+
+
+def _warn_bad_bin(env_name: str, ver: str, path: str) -> None:
+    key = (env_name, ver, path)
+    if key not in _WARNED_BINS:
+        _WARNED_BINS.add(key)
+        log.warning(f"⚠️ {env_name}: {ver} için tanımlı ikili yok ya da geçersiz ({path}) — bu kayıt yok sayıldı")
 
 
 def _target_bin(lang: str, version: str) -> str | None:
