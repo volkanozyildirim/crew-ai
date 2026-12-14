@@ -219,11 +219,31 @@ def sensitive_apply(root: Path, files: list[str]) -> None:
         raise RuntimeError("SensitiveParameter düzeltmesi hata verdi: " + ((r.stderr or r.stdout) or "").strip()[-600:])
 
 
-def php_apply(root: Path, scope: dict[str, list[str]], version: str) -> None:
+def rector_version(rule, version: str, upgrade_to: str = "") -> str:
+    """Rector'un bu kural için çalışacağı PHP sürümü. Varsayılan ŞİMDİKİ üretim sürümüdür (çıktı bugün
+    de çalışmalı). Tek istisna: Rector bir kuralı kendi asgari sürümünün altında HİÇ çalıştırmaz —
+    #305 (core 8.2 → 8.5, `Type $x = null`): `ExplicitNullableParamTypeRector` 8.4 kuralı, 8.2 ile
+    çağrılınca 103 yerin hiçbirine dokunmadı, hepsi LLM penceresine kaldı ve pencereler ilgisiz boş
+    satırları sildi. Sürüm yükseltme hazırlığında, kural şimdiki sürümden yeniyse VE katalog
+    düzeltmenin şimdiki sürümde çalıştığını söylüyorsa (`fix_min ≤ şimdiki`; `?Type` 7.1'den beri
+    geçerli) Rector kuralın KENDİ sürümüyle (`since`) koşar — hedef sürümle değil. İkinci kat:
+    `_production_drops` değişen dosyaları üretim sürümünün kendi aracıyla denetler."""
+    from agile_sdlc_crew.quality import php_modern
+    if not upgrade_to or rule is None:
+        return version
+    try:
+        cur, to = php_modern._ver(version), php_modern._ver(upgrade_to)
+    except ValueError:
+        return version
+    if cur < rule.since <= to and rule.fix_min <= cur:
+        return rule.since_str
+    return version
+
+
+def php_apply(root: Path, scope: dict[str, list[str]], version: str, upgrade_to: str = "") -> None:
     """Rector'u repo dışındaki geçici bir yapılandırmayla çalıştır (repo'ya dosya yazılmaz).
-    Ortam süzülür (Azure/Sonar anahtarları Rector'a geçmez)."""
-    import tempfile
-    from agile_sdlc_crew import verify
+    Ortam süzülür (Azure/Sonar anahtarları Rector'a geçmez). Kurallar Rector sürümüne göre
+    gruplanır (`rector_version`); olağan durumda tek grup = üretim sürümü."""
     from agile_sdlc_crew.quality import php_modern
     rules = {r.key: r for r in php_modern.load_rules()}
     own = {k: v for k, v in scope.items() if php_modern.fixer_fixable(rules.get(k))}
@@ -239,6 +259,19 @@ def php_apply(root: Path, scope: dict[str, list[str]], version: str) -> None:
     binp = php_modern.rector_bin()
     if not binp:
         raise RuntimeError("Rector kurulu değil (CREW_RECTOR_BIN / ~/.crew_tools/rector)")
+    by_ver: dict[str, dict[str, list[str]]] = {}
+    for k, v in scope.items():
+        by_ver.setdefault(rector_version(rules[k], version, upgrade_to), {})[k] = v
+    for ver in sorted(by_ver):
+        if ver != version:
+            log.info(f"  🧰 Rector {', '.join(sorted(by_ver[ver]))} için PHP {ver} kural sürümüyle çalışıyor "
+                     f"(üretim {version}; düzeltme {version} sürümünde de geçerli)")
+        _rector_run(root, by_ver[ver], ver, binp)
+
+
+def _rector_run(root: Path, scope: dict[str, list[str]], version: str, binp: str) -> None:
+    import tempfile
+    from agile_sdlc_crew import verify
     with tempfile.TemporaryDirectory(prefix="tempo-rector-") as td:
         cfg = Path(td) / "rector.php"
         cfg.write_text(rector_config(root, scope, version, Path(td) / "cache"), encoding="utf-8")
@@ -347,7 +380,8 @@ def batch_window_fix(root: Path, items: list[tuple[str, list[int], str]], *, rad
         parts += [f"R{n}. {r}" for n, r in enumerate(rules, 1)]
         parts.append(
             "Each window below shows numbered lines ('NNNNN| ' is NOT part of the file). In each window CHANGE "
-            "ONLY its target lines, applying the rule(s) named for it; every other line stays byte-identical. "
+            "ONLY its target lines, applying the rule(s) named for it; every other line stays byte-identical — "
+            "blank lines included: never drop, add or move an empty line. "
             "If a target line cannot be changed safely, leave it as it is.\n"
             f"Return EXACTLY {len(chunk)} ```php code blocks, one per window, in the same order — each the "
             "COMPLETE new version of that window (unchanged lines included), WITHOUT the 'NNNNN| ' prefixes. "
@@ -450,6 +484,105 @@ def fix_review_issues(root: Path, issues: list[dict], files: set[str], *, ask=No
     return batch_window_fix(root, items, radius=REVIEW_FIX_RADIUS, ask=ask) if items else 0
 
 
+# ── Düzen koruma: dönüşümün dokunmadığı yerde boş satırlar ve satır sonu boşlukları main'deki gibi ──
+# #305 / PR #48283: pencere yanıtları imza satırını düzeltirken komşu boş satırları da sildi (7 dosya).
+# İnceleme her birini "ilgisiz biçim değişikliği" diye major saydı, 7 satır içi yorum yazıldı, iş
+# needs_human'a düştü. İstemdeki "byte-identical" kuralı buna yetmedi — yanıt denetlenmeli, rica
+# edilmemeli. Karşılaştırma pencerenin önceki hâliyle değil main'deki ASIL dosyayladır: ancak böyle
+# (a) aracın (Rector) kendi sildiği boş satır da geri gelir, (b) bir inceleme turunun geri koyduğu
+# satır yeniden silinmez.
+def _eol(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _layout_hunk(old: list[str], new: list[str]) -> list[str]:
+    """Bir fark bloğu. Anlamlı (boş olmayan) satırlar eşlenir; ART ARDA iki eşleşmiş satırın arasındaki
+    boşluk eski dosyadan alınır, eşleşen satır yalnız satır sonu boşluğunda farklıysa eski hâli kalır.
+    Eklenen / silinen / sayısı değişen satırların çevresinde yeni düzen geçerlidir. Girinti ve satır
+    içi boşluk HİÇ değişmez (heredoc kapanış girintisi anlam taşır)."""
+    import difflib
+    so = [i for i, ln in enumerate(old) if ln.strip()]
+    sn = [j for j, ln in enumerate(new) if ln.strip()]
+
+    def gap(lines: list[str], idx: list[int], k: int) -> list[str]:
+        return lines[(idx[k - 1] + 1 if k else 0):idx[k]]
+    pairs: list[tuple[int | None, int]] = []   # (eski anlamlı sıra no | None, yeni anlamlı sıra no)
+    sm = difflib.SequenceMatcher(None, [old[i].strip() for i in so], [new[j].strip() for j in sn], autojunk=False)
+    for tag, a1, a2, b1, b2 in sm.get_opcodes():
+        same = tag == "equal" or (tag == "replace" and a2 - a1 == b2 - b1)
+        pairs += [((a1 + k) if same else None, b1 + k) for k in range(b2 - b1)]
+    out: list[str] = []
+    prev: tuple[int, int] = (-1, -1)           # blok sınırı: iki yanda da eşit satır var → eşleşmiş sayılır
+    for a, b in pairs:
+        aligned = a is not None and prev == (a - 1, b - 1)
+        out += gap(old, so, a) if aligned else gap(new, sn, b)
+        o, n = (old[so[a]] if a is not None else None), new[sn[b]]
+        out.append(o if o is not None and o.rstrip() == n.rstrip() else n)
+        prev = (a, b) if a is not None else (-9, -9)
+    tail_old = old[(so[-1] + 1 if so else 0):]
+    tail_new = new[(sn[-1] + 1 if sn else 0):]
+    return out + (tail_old if prev == (len(so) - 1, len(sn) - 1) else tail_new)
+
+
+def keep_layout(old: str, new: str) -> str:
+    """`new`'in anlamlı içeriği, `old`'un düzeniyle: dönüşümün dokunmadığı satır aralarında silinen boş
+    satırlar geri gelir, eklenenler kalkar, yalnız satır sonu boşluğu değişen satır eski hâline döner.
+    Değişmez: çıktının boş olmayan satırları (satır sonu boşluğu dışında) `new` ile AYNIDIR — değilse
+    `new` aynen döner. Salt metin işlemi; kod çalıştırılmaz."""
+    import difflib
+    if not old or not new or old == new:
+        return new
+    ol, nl = old.splitlines(keepends=True), new.splitlines(keepends=True)
+    lo = 0
+    while lo < min(len(ol), len(nl)) and ol[lo] == nl[lo]:
+        lo += 1
+    hi = 0
+    while hi < min(len(ol), len(nl)) - lo and ol[-1 - hi] == nl[-1 - hi]:
+        hi += 1
+    om, nm = ol[lo:len(ol) - hi], nl[lo:len(nl) - hi]
+    out = list(nl[:lo])
+    for tag, a1, a2, b1, b2 in difflib.SequenceMatcher(None, om, nm).get_opcodes():
+        out += nm[b1:b2] if tag == "equal" else _layout_hunk(om[a1:a2], nm[b1:b2])
+    out += nl[len(nl) - hi:] if hi else []
+    eol = _eol(new)
+    out = [ln if (i == len(out) - 1 or ln.endswith(("\n", "\r"))) else ln + eol for i, ln in enumerate(out)]
+    if [ln.rstrip() for ln in out if ln.strip()] != [ln.rstrip() for ln in nl if ln.strip()]:
+        return new
+    return "".join(out)
+
+
+def restore_layout(root: Path, files: list[str]) -> int:
+    """Kapsamdaki PHP dosyalarında düzeni main'deki hâle çek (`keep_layout`). Sonuç `php -l`'den
+    geçmezse o dosya olduğu gibi kalır. Yalnız PHP: Python'da girinti anlamdır, Go çıktısı zaten
+    gofmt'tan geçer. Döner: düzeltilen dosya sayısı."""
+    from agile_sdlc_crew import pipeline_config as pc
+    if not pc.get("CREW_MODERN_FIX_KEEP_LAYOUT"):
+        return 0
+    n = 0
+    for f in files:
+        path = root / f
+        if not f.endswith(".php") or not path.is_file():
+            continue
+        try:
+            new = path.read_bytes().decode("utf-8")
+            old = subprocess.run(["git", "show", f"origin/main:{f}"], cwd=str(root), capture_output=True,
+                                 timeout=60).stdout.decode("utf-8")
+        except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+            continue
+        fixed = keep_layout(old, new)
+        if fixed == new:
+            continue
+        path.write_bytes(fixed.encode("utf-8"))
+        if not _php_lint_ok(path):
+            path.write_bytes(new.encode("utf-8"))
+            log.info(f"  🧰 {f}: düzen geri yüklemesi php -l'den geçmedi — araç çıktısı kaldı")
+            continue
+        n += 1
+    if n:
+        log.info(f"  🧰 {n} dosyada ilgisiz boş satır / satır sonu boşluğu değişikliği geri alındı")
+    return n
+
+
 _PROP_DEFAULT = re.compile(r"^\s*(?:public|protected|private)(?:\s+readonly)?(?:\s+(?P<type>[?\w\\|]+))?"
                            r"\s+\$(?P<name>\w+)\s*=\s*(?P<val>[^;]+);", re.M)
 
@@ -514,14 +647,15 @@ def _changed_in_scope(root: Path, files: list[str]) -> list[str]:
     return [f for f in changed if f in files]
 
 
-def apply_tool(root: Path, lang: str, scope: dict[str, list[str]], version: str) -> list[str]:
+def apply_tool(root: Path, lang: str, scope: dict[str, list[str]], version: str,
+               upgrade_to: str = "") -> list[str]:
     """Aracı yalnız kapsamdaki kurallar/dosyalar için çalıştır; değişen kapsam dosyaları."""
     from agile_sdlc_crew.quality import modern
     files = sorted({f for fs in scope.values() for f in fs})
     if lang == "go":
         go_apply(root, scope)
     elif lang == "php":
-        php_apply(root, scope, version)
+        php_apply(root, scope, version, upgrade_to)
     elif lang == "python":
         codes = sorted({r.split(":")[0] for r in scope if not r.endswith(":manual")})
         tv = "py" + version.replace(".", "")
@@ -709,10 +843,12 @@ def _run_scoped(client, db, pipeline, verify, pc, wl, modern, _add_wi_comment, _
     from agile_sdlc_crew.pr_review import run_pr_review
     left = {"fixed": 0, "remaining": [], "skipped": []}
     with _detached(root):
-        # Sürüm yükseltme hazırlığında da araç ŞİMDİKİ üretim sürümüyle çalışır (çıktı bugün de çalışmalı)
-        apply_tool(root, lang, scope, version)
+        # Sürüm yükseltme hazırlığında da araç ŞİMDİKİ üretim sürümüyle çalışır (çıktı bugün de çalışmalı);
+        # tek istisna Rector'un kendi asgari sürümünün altında çalıştırmadığı kural (rector_version).
+        apply_tool(root, lang, scope, version, upgrade_to=upgrade_to)
         if lang == "php":
             left = fix_leftovers(root, scope, version, upgrade_to=upgrade_to)
+            restore_layout(root, files_all)
         changed = _changed_in_scope(root, files_all)
         contents = {f: (root / f).read_text(encoding="utf-8") for f in changed}
         # İnceleme TÜM dosyaların diff'ini görsün (pr_review.tool_diff_context) — eski hâl origin/main
@@ -847,6 +983,7 @@ def _run_scoped(client, db, pipeline, verify, pc, wl, modern, _add_wi_comment, _
                 more = fix_leftovers(root, {k: [f for f in v if f in contents] for k, v in scope.items()}, version,
                                      upgrade_to=upgrade_to)
                 left = {**more, "fixed": left["fixed"] + more["fixed"]}
+                restore_layout(root, list(contents))
             new = {f: (root / f).read_text(encoding="utf-8") for f in _changed_in_scope(root, list(contents))}
             fix_res = verify.verify(root, list(new)) if new else {"ok": True}
             # İnceleme düzeltmesini model yazar: üretim sürümünde ayrışmayan dosya itilmez (araç çıktısı kalır)

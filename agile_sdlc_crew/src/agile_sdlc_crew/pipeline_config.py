@@ -727,6 +727,13 @@ SCHEMA: list[dict] = [
         "desc": "Araçtan (Rector) sonra kapsam dosyaları yeniden taranır; satır-yerel kuralın kalan her yeri ±6 satırlık pencerede LLM'e (CREW_MODERN_FIX_DEV_PROFILE) düzelttirilir, php -l'den geçmeyen dosya geri alınır. Aracı olmayan satır-yerel kurallar (?->, deprecated fonksiyonlar…) tamamen bu yolla düzeltilir. #264: Rector zincirleme atamayı atladı, satır elle düzeltilmek zorunda kaldı.",
     },
     {
+        "key": "CREW_MODERN_FIX_KEEP_LAYOUT",
+        "label": "Araç düzeltmesi · ilgisiz boş satır değişikliklerini geri al",
+        "type": "bool",
+        "default": True,
+        "desc": "Araç + LLM penceresinden sonra her PHP dosyası main'deki hâliyle karşılaştırılır: dönüşümün dokunmadığı satır aralarında silinen boş satırlar geri konur, eklenenler kaldırılır, yalnız satır sonu boşluğu değişen satır eski hâline döner (girintiye dokunulmaz). Sonuç php -l'den geçmezse dosya olduğu gibi kalır. #305 / PR #48283: pencere yanıtları imza satırlarının yanındaki boş satırları sildi, inceleme 7 dosyada bunu major saydı ve iş insana düştü.",
+    },
+    {
         "key": "CREW_MODERN_FIX_DEV_PROFILE",
         "label": "Araç düzeltmesi · pencere düzeltme modeli (profil)",
         "type": "str",
