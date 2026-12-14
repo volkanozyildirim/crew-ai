@@ -13175,10 +13175,12 @@ def test_upgrade_scan_take():
     check("hedef araç yoksa düşürme yok", modern_fix._upgrade_drops(
         Path("/x"), "php", "8.2", "8.4", ["a.php"], probe=lambda *a, **k: ([], {"ran": False, "tool": "", "reason": ""})) == {})
     src = inspect.getsource(modern_fix._run_scoped)
-    check("Rector sürümü şimdiki üretim sürümü (upgrade_to'dan alınmaz)",
-          "apply_tool(root, lang, scope, version)" in src
+    # #305: hedef sürüm Rector'a HİÇ verilmez; tek istisna kuralın kendi sürümü (rector_version — test_tool_fix_layout)
+    check("Rector sürümü şimdiki üretim sürümü (hedef sürüm yapılandırmaya girmez)",
+          "apply_tool(root, lang, scope, version, upgrade_to=upgrade_to)" in src
           and "fix_leftovers(root, scope, version, upgrade_to=upgrade_to)" in src
-          and "upgrade_to" not in inspect.getsource(modern_fix.php_apply)
+          and "rector_version(rules[k], version, upgrade_to)" in inspect.getsource(modern_fix.php_apply)
+          and "upgrade_to" not in inspect.getsource(modern_fix._rector_run)
           and "upgrade_to" not in inspect.getsource(modern_fix.rector_config)
           and "_upgrade_drops(root, lang, version, upgrade_to, changed)" in src)
     check("run upgrade_to'yu iş kaydından okur", "upgrade_to=upgrade_target(job.get(\"job_payload\")"
@@ -16590,6 +16592,146 @@ def test_tool_fix_production_lint():
           and "{**up_bad, **prod_bad}" in full)
 
 
+def test_tool_fix_layout():
+    """#305 / PR #48283 (core 8.2 → 8.5, `Type $x = null`, 74 dosya). İki kusur üst üste bindi:
+    (1) Rector'un kuralı 8.4 kuralıydı, üretim sürümü 8.2 ile çağrılınca HİÇBİR yere dokunmadı → 103 yerin
+    hepsi LLM penceresine kaldı; (2) pencereler imza satırının yanındaki boş satırları da sildi → inceleme
+    7 dosyada "ilgisiz biçim değişikliği" diye major yazdı, 7 satır içi yorum düştü, iş insana kaldı."""
+    print("\n[TL] araç düzeltmesi: Rector kural sürümü + düzen koruma")
+    import inspect
+    from dataclasses import replace as _replace
+    from agile_sdlc_crew import pipeline_config as _pc
+    from agile_sdlc_crew.quality import modern_fix, php_modern
+    rules = {r.key: r for r in php_modern.load_rules()}
+    rv, inn = modern_fix.rector_version, rules["implicit_nullable"]
+    check("modernleştirmede (yükseltme yok) Rector üretim sürümüyle koşar",
+          rv(inn, "8.2") == "8.2" and rv(inn, "8.4") == "8.4" and rv(inn, "8.2", "") == "8.2")
+    check("yükseltmede: kural şimdiki sürümden yeni + düzeltme şimdiki sürümde geçerli → kuralın KENDİ sürümü (hedef değil)",
+          rv(inn, "8.2", "8.5") == "8.4" and rv(inn, "7.4", "8.5") == "8.4", f"{rv(inn, '8.2', '8.5')}")
+    check("kural üretim sürümünde zaten geçerliyse / hedefin ötesindeyse sürüm değişmez",
+          rv(rules["str_contains"], "8.2", "8.5") == "8.2" and rv(inn, "8.2", "8.3") == "8.2" and rv(inn, "8.4", "8.5") == "8.4")
+    check("düzeltme şimdiki sürümde ÇALIŞMIYORSA (fix_min > şimdiki) kural sürümüne çıkılmaz",
+          rv(_replace(inn, fix_min=(8, 4)), "8.2", "8.5") == "8.2")
+    check("bozuk sürüm / bilinmeyen kural: üretim sürümü", rv(inn, "8.2", "x") == "8.2" and rv(None, "8.2", "8.5") == "8.2")
+    calls = []
+    _rr, _rb, _rc = modern_fix._rector_run, php_modern.rector_bin, php_modern.rector_classes
+    modern_fix._rector_run = lambda root, scope, version, binp: calls.append((version, sorted(scope)))
+    php_modern.rector_bin = lambda: "/x/rector"
+    php_modern.rector_classes = lambda: {r.rector for r in rules.values() if r.rector}
+    try:
+        sc = {"implicit_nullable": ["a.php"], "str_contains": ["b.php"]}
+        modern_fix.php_apply(Path("/x"), sc, "8.2", "8.5")
+        up = list(calls)
+        calls.clear()
+        modern_fix.php_apply(Path("/x"), sc, "8.2")
+        plain = list(calls)
+    finally:
+        modern_fix._rector_run, php_modern.rector_bin, php_modern.rector_classes = _rr, _rb, _rc
+    check("php_apply kuralları Rector sürümüne göre ayrı koşar; yükseltme yokken tek koşu, üretim sürümü",
+          up == [("8.2", ["str_contains"]), ("8.4", ["implicit_nullable"])]
+          and plain == [("8.2", ["implicit_nullable", "str_contains"])], f"{up} {plain}")
+    if php_modern.rector_bin():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "core"
+            (root / "app").mkdir(parents=True)
+            src = ("<?php\nclass A\n{\n    public function f(string $a = null, array $b = [])\n    {\n"
+                   "        $x = 1;\n\n        return $x;\n    }\n\n    public function g() {}\n}\n")
+            (root / "app" / "A.php").write_text(src)
+            modern_fix.php_apply(root, {"implicit_nullable": ["app/A.php"]}, "8.2")
+            same = (root / "app" / "A.php").read_text() == src
+            modern_fix.php_apply(root, {"implicit_nullable": ["app/A.php"]}, "8.2", "8.5")
+            out = (root / "app" / "A.php").read_text()
+            check("Rector 8.2 sürümüyle `Type $x = null`'a dokunmaz (kusurun kendisi); yükseltmede kural sürümüyle düzeltir",
+                  same and out == src.replace("string $a = null", "?string $a = null"), out)
+    else:
+        skip("Rector kural sürümü (gerçek koşu)", "rector kurulu değil")
+
+    # ── düzen koruma ──
+    kl = modern_fix.keep_layout
+    old = ("<?php\nclass T\n{\n    public function __construct(Client $c = null)\n    {\n        $this->c = $c;\n    }\n\n"
+           "    /**\n     * @return int\n     */\n    public function save(array $r = [], Shipment $s = null)\n    {\n"
+           "        $p = $r['x'];   \n\n\n        if (empty($p)) {\n            return 0;\n        }\n\n        return 1;\n    }\n}\n")
+    want = old.replace("Client $c = null", "?Client $c = null").replace("Shipment $s = null", "?Shipment $s = null")
+    lossy = want.replace("    }\n\n    /**", "    }\n    /**").replace("$p = $r['x'];   \n\n\n", "$p = $r['x'];\n")
+    check("PR #48283 örneği: silinen boş satırlar ve satır sonu boşluğu geri gelir, imza düzeltmesi kalır",
+          lossy != want and kl(old, lossy) == want, repr(kl(old, lossy)))
+    check("zaten temiz çıktı (Rector) değişmez; eski hâl = yeni hâl ve boş girdi aynen döner",
+          kl(old, want) == want and kl(old, old) == old and kl("", want) == want and kl(old, "") == "")
+    check("yalnız boş satır eklenmiş / silinmiş dosya eski hâline döner (PR'da değişiklik sayılmaz)",
+          kl(old, old.replace("        return 1;\n", "\n        return 1;\n")) == old
+          and kl(old, old.replace("        }\n\n        return 1;", "        }\n        return 1;")) == old)
+
+    def sig(t):
+        return [x.rstrip() for x in t.splitlines() if x.strip()]
+    added = want.replace("        return 1;\n", "        $q = 2;\n\n        log($q);\n        return 1;\n")
+    check("gerçekten eklenen satırlar kendi boş satırlarıyla kalır", kl(old, added) == added, repr(kl(old, added)))
+    removed = want.replace("        if (empty($p)) {\n            return 0;\n        }\n\n", "")
+    check("silinen satırlar silinmiş kalır; anlamlı içerik yeni hâlle aynı", sig(kl(old, removed)) == sig(removed))
+    split = lossy.replace("public function save(array $r = [], ?Shipment $s = null)",
+                          "public function save(\n        array $r = [],\n        ?Shipment $s = null\n    )")
+    got = kl(old, split)
+    check("satır sayısı değişen blokta yeni düzen kalır; dokunulmayan yerde boş satırlar yine geri gelir",
+          sig(got) == sig(split) and "    }\n\n    /**" in got and "        array $r = [],\n        ?Shipment" in got, repr(got))
+    reind = want.replace("        return 1;", "            return 1;")
+    check("girintiye dokunulmaz (heredoc kapanışında anlam taşır)", kl(old, reind) == reind)
+    crlf_old, crlf_lossy = old.replace("\n", "\r\n"), lossy.replace("\n", "\r\n")
+    check("CRLF dosyada satır sonları korunur", kl(crlf_old, crlf_lossy) == want.replace("\n", "\r\n"))
+    check("dosya sonu satır sonsuzken araya satır girerse satırlar birleşmez",
+          kl("a\n\nb", "a\nb\nc\n") == "a\n\nb\nc\n", repr(kl("a\n\nb", "a\nb\nc\n")))
+    heredoc_old = "<?php\n$s = <<<EOT\n  a\n\n  b\n  EOT;\nf(X $x = null);\n"
+    heredoc_new = "<?php\n$s = <<<EOT\n  a\n  b\n  EOT;\nf(?X $x = null);\n"
+    check("heredoc içinde silinen boş satır da geri gelir (dize içeriği main'deki gibi kalır)",
+          kl(heredoc_old, heredoc_new) == heredoc_old.replace("X $x", "?X $x"))
+
+    # restore_layout: main'deki hâle göre; php -l geçmezse dokunmaz; ayar kapalıyken çalışmaz; yalnız PHP
+    def _g(root, *a):
+        return subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", *a],
+                              cwd=str(root), capture_output=True, text=True)
+    _lint, _get = modern_fix._php_lint_ok, _pc.get
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "core"
+        (root / "app").mkdir(parents=True)
+        (root / "app" / "T.php").write_text(old)
+        (root / "app" / "t.py").write_text("a = 1\n\nb = 2\n")
+        _g(root, "init", "-q")
+        _g(root, "add", "-A")
+        _g(root, "commit", "-q", "-m", "x")
+        _g(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        try:
+            modern_fix._php_lint_ok = lambda p: False
+            (root / "app" / "T.php").write_text(lossy)
+            n_bad = modern_fix.restore_layout(root, ["app/T.php"])
+            kept = (root / "app" / "T.php").read_text() == lossy
+            modern_fix._php_lint_ok = lambda p: True
+            _pc.get = lambda key, *a, **k: False if key == "CREW_MODERN_FIX_KEEP_LAYOUT" else _get(key, *a, **k)
+            n_off = modern_fix.restore_layout(root, ["app/T.php"])
+            _pc.get = _get
+            (root / "app" / "t.py").write_text("a = 1\nb = 2\n")
+            n_ok = modern_fix.restore_layout(root, ["app/T.php", "app/t.py", "app/yok.php"])
+            after = (root / "app" / "T.php").read_text()
+            again = modern_fix.restore_layout(root, ["app/T.php"])
+            (root / "app" / "T.php").write_text(old.replace("        }\n\n        return 1;", "        }\n        return 1;"))
+            modern_fix.restore_layout(root, ["app/T.php"])
+            clean = _g(root, "diff", "--name-only").stdout.split()
+        finally:
+            modern_fix._php_lint_ok, _pc.get = _lint, _get
+    check("restore_layout: php -l geçmezse araç çıktısı kalır; ayar kapalıyken çalışmaz", n_bad == 0 and kept and n_off == 0)
+    check("restore_layout: PHP dosyası main'deki düzene döner, Python'a ve olmayan dosyaya dokunmaz, ikinci koşu boş",
+          n_ok == 1 and after == want and again == 0, f"{n_ok} {again}")
+    check("yalnız boş satırı değişen dosya artık değişmiş sayılmaz (PR'a girmez)", clean == ["app/t.py"], str(clean))
+    check("ayar tanımlı ve varsayılan açık", _pc.get("CREW_MODERN_FIX_KEEP_LAYOUT") is True)
+    src = inspect.getsource(modern_fix._run_scoped)
+    check("düzen koruma hem ilk koşuda hem inceleme düzeltme turunda, içerik okunmadan ÖNCE uygulanır",
+          src.index("restore_layout(root, files_all)") < src.index("changed = _changed_in_scope(root, files_all)")
+          and src.index("restore_layout(root, list(contents))") < src.index("new = {f: (root / f).read_text"))
+    prompts = []
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "A.php").write_text("<?php\n\nf(X $x = null);\n")
+        modern_fix.batch_window_fix(root, [("A.php", [3], "rule")], radius=2, ask=lambda p: (prompts.append(p), "")[1])
+    check("pencere istemi boş satırların korunmasını açıkça ister", prompts and "never drop, add or move an empty line" in prompts[0])
+
+
 def test_upgrade_gates_list():
     """Kullanıcı, 2026-12-04: "geçişe engel maddeleri tek bir listede, bu kadar sıkış tıkış olmayacak şekilde
     göster. arayüz fazla karışık". Engeller kartta beş ayrı yerde duruyordu; artık sunucu tek liste derler."""
@@ -17153,7 +17295,8 @@ def main():
               test_pr_review_prior_discussion, test_pr_review_coverage, test_pr_review_tracking, test_tool_branch_conflicts, test_hero_latest_job,
               test_tool_fix_result_and_logs, test_nr_app_infer, test_quality_detail, test_repo_docs,
               test_upsec_cache_and_auto, test_scan_tree_and_tool_left, test_upgrade_merge_gate,
-              test_tool_fix_production_lint, test_upgrade_gates_list, test_upgrade_dep_bump):
+              test_tool_fix_production_lint, test_upgrade_gates_list, test_upgrade_dep_bump,
+              test_tool_fix_layout):
         try:
             t()
         except Exception as e:
